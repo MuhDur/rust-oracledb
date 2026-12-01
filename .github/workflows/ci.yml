@@ -121,6 +121,8 @@ jobs:
           df -h /
       - run: cargo test --workspace --exclude oracledb-pyshim
       - run: cargo test -p oraclemcp-driver-cx --features cassette
+      # The protocol crate without its built-in RustCrypto primitives.
+      - run: cargo test -p oraclemcp-driver-cx-protocol --no-default-features
       - run: cargo test --workspace --exclude oracledb-pyshim --doc
 
   pyshim-unit:

@@ -931,9 +931,14 @@ oracledb-protocol	crates/oracledb-protocol/src/capabilities.rs	pub fn as_u16(sel
 oracledb-protocol	crates/oracledb-protocol/src/capabilities.rs	pub fn negotiate(server_version: u16) -> Result<Self> {
 oracledb-protocol	crates/oracledb-protocol/src/capabilities.rs	pub struct TnsVersion(u16);
 oracledb-protocol	crates/oracledb-protocol/src/crypto.rs	pub fn encrypt_change_password_pair(
+oracledb-protocol	crates/oracledb-protocol/src/crypto.rs	pub fn encrypt_change_password_pair_with<P: Provider + ?Sized>(
 oracledb-protocol	crates/oracledb-protocol/src/crypto.rs	pub fn generate_verifier(
+oracledb-protocol	crates/oracledb-protocol/src/crypto.rs	pub fn generate_verifier_with<P: Provider + ?Sized>(
 oracledb-protocol	crates/oracledb-protocol/src/crypto.rs	pub fn verify_server_response(
+oracledb-protocol	crates/oracledb-protocol/src/crypto.rs	pub fn verify_server_response_with<P: Provider + ?Sized>(
 oracledb-protocol	crates/oracledb-protocol/src/crypto.rs	pub struct EncryptedPassword {
+oracledb-protocol	crates/oracledb-protocol/src/crypto.rs	pub struct RustCryptoProvider;
+oracledb-protocol	crates/oracledb-protocol/src/crypto.rs	pub trait Provider {
 oracledb-protocol	crates/oracledb-protocol/src/dpl.rs	pub const TNS_DPLS_MAX_MESSAGE_SIZE: u64 = 1_073_728_895;
 oracledb-protocol	crates/oracledb-protocol/src/dpl.rs	pub const TNS_DPLS_MAX_PIECE_SIZE: usize = 0xfff0;
 oracledb-protocol	crates/oracledb-protocol/src/dpl.rs	pub const TNS_DPLS_MAX_SHORT_LENGTH: usize = 0xfa;
