@@ -31,9 +31,44 @@ pub fn oraclemcp_driver_cx_protocol::crypto::EncryptedPassword::eq(&self, &oracl
 impl core::fmt::Debug for oraclemcp_driver_cx_protocol::crypto::EncryptedPassword
 pub fn oraclemcp_driver_cx_protocol::crypto::EncryptedPassword::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for oraclemcp_driver_cx_protocol::crypto::EncryptedPassword
+pub struct oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider
+impl core::clone::Clone for oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::clone(&self) -> oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider
+impl core::default::Default for oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::default() -> oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider
+impl core::fmt::Debug for oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider
+impl oraclemcp_driver_cx_protocol::crypto::Provider for oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::aes256_cbc_decrypt(&self, &[u8; 32], &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::aes256_cbc_encrypt(&self, &[u8; 32], &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::fill_random(&self, &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::md5(&self, &[&[u8]]) -> oraclemcp_driver_cx_protocol::Result<[u8; 16]>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::pbkdf2_hmac_sha512(&self, &[u8], &[u8], u32, &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::sha1(&self, &[&[u8]]) -> oraclemcp_driver_cx_protocol::Result<[u8; 20]>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::sha512(&self, &[&[u8]]) -> oraclemcp_driver_cx_protocol::Result<[u8; 64]>
+pub trait oraclemcp_driver_cx_protocol::crypto::Provider
+pub fn oraclemcp_driver_cx_protocol::crypto::Provider::aes256_cbc_decrypt(&self, &[u8; 32], &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::Provider::aes256_cbc_encrypt(&self, &[u8; 32], &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::Provider::fill_random(&self, &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::Provider::md5(&self, &[&[u8]]) -> oraclemcp_driver_cx_protocol::Result<[u8; 16]>
+pub fn oraclemcp_driver_cx_protocol::crypto::Provider::pbkdf2_hmac_sha512(&self, &[u8], &[u8], u32, &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::Provider::sha1(&self, &[&[u8]]) -> oraclemcp_driver_cx_protocol::Result<[u8; 20]>
+pub fn oraclemcp_driver_cx_protocol::crypto::Provider::sha512(&self, &[&[u8]]) -> oraclemcp_driver_cx_protocol::Result<[u8; 64]>
+impl oraclemcp_driver_cx_protocol::crypto::Provider for oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::aes256_cbc_decrypt(&self, &[u8; 32], &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::aes256_cbc_encrypt(&self, &[u8; 32], &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::fill_random(&self, &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::md5(&self, &[&[u8]]) -> oraclemcp_driver_cx_protocol::Result<[u8; 16]>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::pbkdf2_hmac_sha512(&self, &[u8], &[u8], u32, &mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::sha1(&self, &[&[u8]]) -> oraclemcp_driver_cx_protocol::Result<[u8; 20]>
+pub fn oraclemcp_driver_cx_protocol::crypto::RustCryptoProvider::sha512(&self, &[&[u8]]) -> oraclemcp_driver_cx_protocol::Result<[u8; 64]>
 pub fn oraclemcp_driver_cx_protocol::crypto::encrypt_change_password_pair(&[u8], &[u8], &[u8]) -> oraclemcp_driver_cx_protocol::Result<(alloc::string::String, alloc::string::String)>
+pub fn oraclemcp_driver_cx_protocol::crypto::encrypt_change_password_pair_with<P: oraclemcp_driver_cx_protocol::crypto::Provider + ?core::marker::Sized>(&P, &[u8], &[u8], &[u8]) -> oraclemcp_driver_cx_protocol::Result<(alloc::string::String, alloc::string::String)>
 pub fn oraclemcp_driver_cx_protocol::crypto::generate_verifier(&[u8], &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>, u32) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::crypto::EncryptedPassword>
+pub fn oraclemcp_driver_cx_protocol::crypto::generate_verifier_with<P: oraclemcp_driver_cx_protocol::crypto::Provider + ?core::marker::Sized>(&P, &[u8], &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>, u32) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::crypto::EncryptedPassword>
 pub fn oraclemcp_driver_cx_protocol::crypto::verify_server_response(&[u8], &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::crypto::verify_server_response_with<P: oraclemcp_driver_cx_protocol::crypto::Provider + ?core::marker::Sized>(&P, &[u8], &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> oraclemcp_driver_cx_protocol::Result<()>
 pub mod oraclemcp_driver_cx_protocol::dpl
 pub enum oraclemcp_driver_cx_protocol::dpl::DirectPathColumnValue
 pub oraclemcp_driver_cx_protocol::dpl::DirectPathColumnValue::BinaryDouble(f64)
@@ -1865,6 +1900,8 @@ pub fn oraclemcp_driver_cx_protocol::wire::TtcReader<'_>::with_capacity_bounded<
 pub fn oraclemcp_driver_cx_protocol::wire::TtcReader<'_>::with_capacity_limited<T, F>(&self, usize, usize, F) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<T>> where F: core::ops::function::FnOnce(&oraclemcp_driver_cx_protocol::wire::ProtocolLimits, usize) -> oraclemcp_driver_cx_protocol::Result<()>
 pub fn oraclemcp_driver_cx_protocol::wire::encode_packet(u8, u8, core::option::Option<u16>, &[u8], oraclemcp_driver_cx_protocol::wire::PacketLengthWidth) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
 #[non_exhaustive] pub enum oraclemcp_driver_cx_protocol::ProtocolError
+pub oraclemcp_driver_cx_protocol::ProtocolError::CryptoFailed(alloc::borrow::Cow<'static, str>)
+pub oraclemcp_driver_cx_protocol::ProtocolError::CryptoUnavailable(&'static str)
 pub oraclemcp_driver_cx_protocol::ProtocolError::DirectPathLoadTooMuchData
 pub oraclemcp_driver_cx_protocol::ProtocolError::IncompletePacket
 pub oraclemcp_driver_cx_protocol::ProtocolError::IncompletePacket::available: usize

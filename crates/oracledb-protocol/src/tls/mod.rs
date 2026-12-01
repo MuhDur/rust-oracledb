@@ -12,12 +12,17 @@
 //! * [`wallet`] — `ewallet.pem` / `ewallet.p12` readers and wallet-location
 //!   resolution (including encrypted-PKCS#8 private-key decryption).
 //! * [`sso`] — `cwallet.sso` (auto-login wallet) reader.
+//!
+//! Decrypting wallets (`ewallet.p12`, encrypted `ewallet.pem` keys,
+//! `cwallet.sso`) needs the default-on `rustcrypto` feature.
 
 #![forbid(unsafe_code)]
 
 pub mod dn;
+#[cfg(feature = "rustcrypto")]
 mod pfx;
 pub mod sni;
+#[cfg(feature = "rustcrypto")]
 pub mod sso;
 pub mod wallet;
 

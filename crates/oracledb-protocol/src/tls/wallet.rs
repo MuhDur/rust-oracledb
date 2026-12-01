@@ -432,6 +432,7 @@ pub fn parse_ewallet_pem(
 /// (Oracle PKCS#12 wallets are always password-protected), and
 /// [`WalletError::Pkcs12`] on parse/decrypt failure (including a wrong
 /// password).
+#[cfg(feature = "rustcrypto")]
 pub fn parse_ewallet_p12(
     data: &[u8],
     wallet_password: Option<&str>,
@@ -465,6 +466,7 @@ fn extract_encrypted_key_pem_blocks(pem: &[u8]) -> Vec<String> {
 
 /// Decode one `ENCRYPTED PRIVATE KEY` PEM block and decrypt it to plaintext
 /// PKCS#8 `PrivateKeyInfo` DER.
+#[cfg(feature = "rustcrypto")]
 fn decrypt_encrypted_pem_key(block: &str, password: &str) -> Result<Vec<u8>, WalletError> {
     let (label, doc) = der::Document::from_pem(block)
         .map_err(|e| WalletError::Pem(format!("ENCRYPTED PRIVATE KEY block: {e}")))?;
@@ -474,6 +476,14 @@ fn decrypt_encrypted_pem_key(block: &str, password: &str) -> Result<Vec<u8>, Wal
         )));
     }
     super::pfx::decrypt_encrypted_private_key_info(doc.as_bytes(), password.as_bytes())
+}
+
+/// Without the `rustcrypto` feature there is no cipher to decrypt the key with.
+#[cfg(not(feature = "rustcrypto"))]
+fn decrypt_encrypted_pem_key(_block: &str, _password: &str) -> Result<Vec<u8>, WalletError> {
+    Err(WalletError::KeyDecrypt(
+        "encrypted private keys need the `rustcrypto` feature".to_string(),
+    ))
 }
 
 /// Heuristic: does this PEM buffer use legacy OpenSSL PEM-level encryption?
@@ -527,6 +537,7 @@ pub fn read_ewallet_pem(
 /// Returns [`WalletError::FileMissing`] if the file does not exist,
 /// [`WalletError::Io`] on a read error, and parse errors from
 /// [`parse_ewallet_p12`].
+#[cfg(feature = "rustcrypto")]
 pub fn read_ewallet_p12(
     dir: &Path,
     wallet_password: Option<&str>,

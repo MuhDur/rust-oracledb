@@ -49,6 +49,13 @@ artifacts, and the checked-in API/provenance ledgers.
   Unknown region IDs fail closed, and a named-region OSON timestamp that
   would need local-time rules is refused. Region IDs and names come from
   Oracle timezone file version 45.
+- The protocol crate's O5LOGON code takes its primitives from a
+  `crypto::Provider` (`generate_verifier_with`, `verify_server_response_with`,
+  `encrypt_change_password_pair_with`), so a caller can supply them, for
+  example from a FIPS 140-3 validated module. The RustCrypto dependencies, the
+  `RustCryptoProvider` and the encrypted-wallet readers move behind a new
+  default-on `rustcrypto` feature; with `default-features = false` the crate
+  links no cryptographic implementation. Default builds are unchanged.
 
 ### Changed
 
