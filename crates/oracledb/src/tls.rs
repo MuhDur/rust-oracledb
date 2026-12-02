@@ -401,15 +401,14 @@ pub(crate) fn build_client_config(params: &TlsParams) -> Result<ClientConfig, Er
     // mTLS client identity, if the wallet supplied one.
     let mut config = if let Some(w) = &params.wallet {
         if w.has_client_identity() {
-            let chain: Vec<CertificateDer<'static>> = w
-                .client_cert_chain
-                .iter()
-                .map(|der| CertificateDer::from(der.clone()))
-                .collect();
             let key = client_private_key(w)?;
             let signing_key = key_provider
                 .load_private_key(key)
                 .map_err(|e| Error::Tls(format!("client private key rejected: {e}")))?;
+            let spki = signing_key
+                .public_key()
+                .ok_or_else(|| Error::Tls("wallet signing key has no public key".to_string()))?;
+            let chain = client_chain_for_key(&w.client_cert_chain, spki.as_ref())?;
             let certified = Arc::new(CertifiedKey::new(chain, signing_key));
             builder.with_client_cert_resolver(Arc::new(StaticClientCert(certified)))
         } else {
@@ -422,6 +421,37 @@ pub(crate) fn build_client_config(params: &TlsParams) -> Result<ClientConfig, Er
     // SNI is on by default; the connector selects the per-descriptor SNI name.
     config.enable_sni = true;
     Ok(config)
+}
+
+/// PFX bag order need not be TLS certificate order. Present the certificate
+/// belonging to the signing key first and preserve the order of the rest.
+fn client_chain_for_key(
+    certificates: &[Vec<u8>],
+    signing_spki: &[u8],
+) -> Result<Vec<CertificateDer<'static>>, Error> {
+    use x509_cert::der::{Decode, Encode};
+
+    let mut matching = certificates.iter().enumerate().filter_map(|(index, der)| {
+        x509_cert::Certificate::from_der(der)
+            .and_then(|cert| cert.tbs_certificate.subject_public_key_info.to_der())
+            .is_ok_and(|spki| spki == signing_spki)
+            .then_some(index)
+    });
+    let leaf = matching
+        .next()
+        .ok_or_else(|| Error::Tls("wallet has no certificate matching its private key".into()))?;
+    if matching.next().is_some() {
+        return Err(Error::Tls(
+            "wallet has multiple certificates matching its private key".into(),
+        ));
+    }
+    let mut chain: Vec<_> = certificates
+        .iter()
+        .cloned()
+        .map(CertificateDer::from)
+        .collect();
+    chain[..=leaf].rotate_right(1);
+    Ok(chain)
 }
 
 fn client_private_key(

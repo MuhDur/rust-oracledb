@@ -761,7 +761,44 @@ fn tcps_x509_v1_wallet_client_cert_builds_and_handshakes() {
     // `with_client_auth_cert` rejects it while parsing with webpki; the driver
     // must instead retain the raw DER in a CertifiedKey resolver and complete
     // mTLS against a server that requires the fixture CA's client identity.
-    let params = v1_client_wallet_params("localhost");
+    assert_v1_client_handshake(v1_client_wallet_params("localhost"));
+}
+
+#[test]
+fn adb_post_accept_divergence() {
+    let mut params = v1_client_wallet_params("localhost");
+    let wallet = params.wallet.as_mut().expect("synthetic wallet");
+    // PFX certificate bags can precede the client identity with its issuer.
+    // The TLS Certificate message still needs the signing key's leaf first.
+    wallet.client_cert_chain.reverse();
+    assert_v1_client_handshake(params);
+}
+
+#[test]
+fn wallet_without_a_matching_client_leaf_is_rejected() {
+    let mut params = v1_client_wallet_params("localhost");
+    let wallet = params.wallet.as_mut().expect("synthetic wallet");
+    wallet.client_cert_chain.remove(0);
+    let error = tls::build_client_config(&params).expect_err("only the issuer remains");
+    assert!(
+        matches!(error, Error::Tls(reason) if reason == "wallet has no certificate matching its private key")
+    );
+}
+
+#[test]
+fn wallet_with_two_certificates_for_the_client_key_is_rejected() {
+    let mut params = v1_client_wallet_params("localhost");
+    let wallet = params.wallet.as_mut().expect("synthetic wallet");
+    // Both fixture leaves use leaf.key, but have different signed certificates.
+    let (other_chain, _) = fixture_server_credentials();
+    wallet.client_cert_chain.push(other_chain[0].to_vec());
+    let error = tls::build_client_config(&params).expect_err("ambiguous client identity");
+    assert!(
+        matches!(error, Error::Tls(reason) if reason == "wallet has multiple certificates matching its private key")
+    );
+}
+
+fn assert_v1_client_handshake(params: TlsParams) {
     tls::build_client_config(&params)
         .expect("X.509 v1 client certificate must build a rustls client config");
 
