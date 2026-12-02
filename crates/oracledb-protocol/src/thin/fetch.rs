@@ -502,6 +502,7 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
                 if result.columns.is_empty() && !out_bind_indexes.is_empty() {
                     parse_out_bind_row_data(
                         &mut reader,
+                        capabilities,
                         &mut result,
                         bind_columns,
                         &out_bind_indexes,
@@ -509,6 +510,7 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
                 } else if result.columns.is_empty() && !output_bind_indexes.is_empty() {
                     parse_returning_row_data(
                         &mut reader,
+                        capabilities,
                         &mut result,
                         bind_columns,
                         output_bind_indexes,
@@ -516,6 +518,7 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
                 } else {
                     parse_row_data(
                         &mut reader,
+                        capabilities,
                         &mut result,
                         bit_vector.as_deref(),
                         previous_row,
@@ -888,6 +891,7 @@ pub(crate) fn parse_bit_vector(reader: &mut TtcReader<'_>, num_columns: usize) -
 
 pub(crate) fn parse_row_data(
     reader: &mut TtcReader<'_>,
+    capabilities: ClientCapabilities,
     result: &mut QueryResult,
     bit_vector: Option<&[u8]>,
     previous_row: Option<&[Option<QueryValue>]>,
@@ -912,6 +916,7 @@ pub(crate) fn parse_row_data(
         }
         row.push(parse_column_value_with_lob_mode(
             reader,
+            capabilities,
             metadata,
             lob_decode_mode,
         )?);
@@ -931,6 +936,7 @@ pub(crate) fn parse_row_data(
 
 pub(crate) fn parse_out_bind_row_data(
     reader: &mut TtcReader<'_>,
+    capabilities: ClientCapabilities,
     result: &mut QueryResult,
     bind_columns: &[ColumnMetadata],
     out_bind_indexes: &[usize],
@@ -952,7 +958,7 @@ pub(crate) fn parse_out_bind_row_data(
             let mut values: Vec<Option<QueryValue>> =
                 reader.with_capacity_limited(num_elements, 1, ProtocolLimits::check_batch_rows)?;
             for _ in 0..num_elements {
-                let value = parse_column_value(reader, metadata)?;
+                let value = parse_column_value(reader, capabilities, metadata)?;
                 let actual_num_bytes = reader.read_sb4()?;
                 values.push(apply_out_bind_actual_num_bytes(
                     metadata,
@@ -966,7 +972,7 @@ pub(crate) fn parse_out_bind_row_data(
                 .push((*index, Some(QueryValue::Array(values))));
             continue;
         }
-        let value = parse_column_value(reader, metadata)?;
+        let value = parse_column_value(reader, capabilities, metadata)?;
         let actual_num_bytes = reader.read_sb4()?;
         result.out_values.push((
             *index,
@@ -983,6 +989,7 @@ pub(crate) fn parse_out_bind_row_data(
 
 pub(crate) fn parse_returning_row_data(
     reader: &mut TtcReader<'_>,
+    capabilities: ClientCapabilities,
     result: &mut QueryResult,
     bind_columns: &[ColumnMetadata],
     output_bind_indexes: &[usize],
@@ -1002,7 +1009,7 @@ pub(crate) fn parse_returning_row_data(
         let mut values: Vec<Option<QueryValue>> =
             reader.with_capacity_limited(num_rows, 1, ProtocolLimits::check_batch_rows)?;
         for _ in 0..num_rows {
-            let value = parse_column_value(reader, metadata)?;
+            let value = parse_column_value(reader, capabilities, metadata)?;
             let actual_num_bytes = reader.read_sb4()?;
             values.push(apply_out_bind_actual_num_bytes(
                 metadata,
@@ -1044,13 +1051,20 @@ pub(crate) fn is_duplicate_column(bit_vector: Option<&[u8]>, column_num: usize) 
 
 pub(crate) fn parse_column_value(
     reader: &mut TtcReader<'_>,
+    capabilities: ClientCapabilities,
     metadata: &ColumnMetadata,
 ) -> Result<Option<QueryValue>> {
-    parse_column_value_with_lob_mode(reader, metadata, LobDecodeMode::DefineMetadata)
+    parse_column_value_with_lob_mode(
+        reader,
+        capabilities,
+        metadata,
+        LobDecodeMode::DefineMetadata,
+    )
 }
 
 fn parse_column_value_with_lob_mode(
     reader: &mut TtcReader<'_>,
+    capabilities: ClientCapabilities,
     metadata: &ColumnMetadata,
     lob_decode_mode: LobDecodeMode,
 ) -> Result<Option<QueryValue>> {
@@ -1138,7 +1152,7 @@ fn parse_column_value_with_lob_mode(
         }
         ORA_TYPE_NUM_VECTOR => parse_vector_value(reader),
         ORA_TYPE_NUM_JSON => parse_json_value(reader),
-        ORA_TYPE_NUM_CURSOR => parse_cursor_value(reader).map(Some),
+        ORA_TYPE_NUM_CURSOR => parse_cursor_value(reader, capabilities).map(Some),
         ORA_TYPE_NUM_OBJECT => parse_object_value(reader, metadata),
         _ => Err(ProtocolError::UnsupportedFeature("query column type")),
     }
@@ -1178,6 +1192,7 @@ enum ColumnSlot<'buf> {
 /// directly with zero allocation.
 fn parse_column_slot<'buf>(
     reader: &mut TtcReader<'buf>,
+    capabilities: ClientCapabilities,
     metadata: &ColumnMetadata,
     number_arena: &mut String,
     owned_arena: &mut Vec<QueryValue>,
@@ -1367,7 +1382,8 @@ fn parse_column_slot<'buf>(
         // Json, Cursor, Object, UROWID) goes through the owned decode and is
         // parked in the owned arena. These are the cold / non-borrowable cases.
         _ => {
-            let value = parse_column_value_with_lob_mode(reader, metadata, lob_decode_mode)?;
+            let value =
+                parse_column_value_with_lob_mode(reader, capabilities, metadata, lob_decode_mode)?;
             Ok(park(owned_arena, value))
         }
     }
@@ -1419,6 +1435,7 @@ impl BorrowedBytes<'_> {
 #[derive(Clone, Debug)]
 pub struct BorrowedRowBatch {
     buffer: Vec<u8>,
+    capabilities: ClientCapabilities,
     columns: Vec<ColumnMetadata>,
     /// Byte offset into `buffer` where each row's column values begin.
     row_starts: Vec<usize>,
@@ -1446,6 +1463,7 @@ impl BorrowedRowBatch {
     pub fn new(buffer: Vec<u8>, columns: Vec<ColumnMetadata>, row_starts: Vec<usize>) -> Self {
         Self {
             buffer,
+            capabilities: ClientCapabilities::default(),
             columns,
             row_starts,
             row_bit_vectors: Vec::new(),
@@ -1538,6 +1556,7 @@ impl BorrowedRowBatch {
                 }
                 let slot = parse_column_slot(
                     &mut reader,
+                    self.capabilities,
                     metadata,
                     &mut number_arena,
                     &mut owned_arena,
@@ -1727,6 +1746,7 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
                 row_bit_vectors.push(bit_vector.clone());
                 skip_row_data(
                     &mut reader,
+                    capabilities,
                     &result_columns,
                     bit_vector.as_deref(),
                     fetch_long_status,
@@ -1811,6 +1831,7 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
 
     let batch = BorrowedRowBatch {
         buffer: payload.to_vec(),
+        capabilities,
         columns: result_columns,
         row_starts,
         row_bit_vectors,
@@ -1844,6 +1865,7 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
 /// consumed when `fetch_long_status`.
 fn skip_row_data(
     reader: &mut TtcReader<'_>,
+    capabilities: ClientCapabilities,
     columns: &[ColumnMetadata],
     bit_vector: Option<&[u8]>,
     fetch_long_status: bool,
@@ -1878,7 +1900,8 @@ fn skip_row_data(
         } else {
             // Cold / non-byte-field type, or a zero-buffer-size column: defer to
             // the full owned decode purely to advance the reader correctly.
-            let _ = parse_column_value_with_lob_mode(reader, metadata, lob_decode_mode)?;
+            let _ =
+                parse_column_value_with_lob_mode(reader, capabilities, metadata, lob_decode_mode)?;
         }
         if fetch_long_status
             && matches!(
@@ -2326,10 +2349,13 @@ pub(crate) fn parse_object_value(
     }))))
 }
 
-pub(crate) fn parse_cursor_value(reader: &mut TtcReader<'_>) -> Result<QueryValue> {
+pub(crate) fn parse_cursor_value(
+    reader: &mut TtcReader<'_>,
+    capabilities: ClientCapabilities,
+) -> Result<QueryValue> {
     reader.skip(1)?;
     let mut result = QueryResult::default();
-    parse_describe_info(reader, ClientCapabilities::default(), &mut result)?;
+    parse_describe_info(reader, capabilities, &mut result)?;
     let cursor_id = u32::from(reader.read_ub2()?);
     Ok(QueryValue::Cursor(Box::new(CursorValue {
         columns: result.columns,
@@ -2858,6 +2884,48 @@ mod mutation_decode_tests {
     }
 
     #[test]
+    fn nested_cursor_descriptions_use_the_negotiated_field_version() {
+        let columns = [column("CHILD", ORA_TYPE_NUM_CURSOR, 0, 4)];
+        for field_version in [TNS_CCAP_FIELD_VERSION_12_2, TNS_CCAP_FIELD_VERSION_23_4] {
+            let mut writer = TtcWriter::new();
+            writer.write_u8(TNS_MSG_TYPE_ROW_DATA);
+            writer.write_u8(0); // cursor describe marker
+            write_describe_body(
+                &mut writer,
+                field_version,
+                &[ColumnRecord::scalar("N", ORA_TYPE_NUM_NUMBER, 0, 22)],
+            );
+            writer.write_ub2(17); // nested cursor id, after its column description
+            writer.write_u8(TNS_MSG_TYPE_STATUS);
+            writer.write_ub4(0);
+            writer.write_ub2(0);
+            let bytes = writer.into_bytes();
+            let caps = caps(field_version);
+            let result = parse_fetch_response_with_context(&bytes, caps, &columns, None).unwrap();
+            let Some(QueryValue::Cursor(child)) = result.cell(0, 0) else {
+                panic!("expected nested cursor");
+            };
+            assert_eq!(child.cursor_id, 17);
+            assert_eq!(child.columns.len(), 1);
+            assert_eq!(child.columns[0].name(), "N");
+            assert_eq!(child.columns[0].ora_type_num, ORA_TYPE_NUM_NUMBER);
+
+            let borrowed = parse_query_response_borrowed(&bytes, caps, &columns, None).unwrap();
+            assert_eq!(borrowed.batch.row_count(), 1);
+            borrowed
+                .batch
+                .for_each_row_ref(|row| {
+                    assert_eq!(
+                        row[0].as_ref().map(QueryValueRef::to_owned_value).as_ref(),
+                        result.cell(0, 0)
+                    );
+                    Ok::<(), ProtocolError>(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn response_flush_breaks_before_trailing_unknown_message() {
         let payload = [TNS_MSG_TYPE_FLUSH_OUT_BINDS, 0xff];
         parse_query_response(&payload, caps(TNS_CCAP_FIELD_VERSION_23_4))
@@ -3212,7 +3280,8 @@ mod mutation_decode_tests {
             let payload = writer.into_bytes();
             let mut reader = TtcReader::new(&payload);
             assert_eq!(
-                parse_column_value(&mut reader, &metadata).expect("scalar decode"),
+                parse_column_value(&mut reader, ClientCapabilities::default(), &metadata)
+                    .expect("scalar decode"),
                 expected,
                 "owned scalar decode for {}",
                 metadata.name()
@@ -3232,6 +3301,7 @@ mod mutation_decode_tests {
         assert!(matches!(
             parse_column_value(
                 &mut reader,
+                ClientCapabilities::default(),
                 &column("CLOB", ORA_TYPE_NUM_CLOB, CS_FORM_IMPLICIT, 4000)
             )
             .expect("lob decode"),
@@ -3247,6 +3317,7 @@ mod mutation_decode_tests {
         assert_eq!(
             parse_column_value(
                 &mut reader,
+                ClientCapabilities::default(),
                 &column("VEC", ORA_TYPE_NUM_VECTOR, CS_FORM_IMPLICIT, 4000)
             )
             .expect("vector decode"),
@@ -3262,6 +3333,7 @@ mod mutation_decode_tests {
         assert_eq!(
             parse_column_value(
                 &mut reader,
+                ClientCapabilities::default(),
                 &column("JSON", ORA_TYPE_NUM_JSON, CS_FORM_IMPLICIT, 4000)
             )
             .expect("json decode"),
@@ -3295,7 +3367,7 @@ mod mutation_decode_tests {
         let bytes = writer.into_bytes();
         let mut reader = TtcReader::new(&bytes);
         assert!(matches!(
-            parse_column_value(&mut reader, &object_metadata).expect("object decode"),
+            parse_column_value(&mut reader, ClientCapabilities::default(), &object_metadata).expect("object decode"),
             Some(QueryValue::Object(object))
                 if object.schema.as_deref() == Some("S")
                     && object.type_name.as_deref() == Some("T")
@@ -3311,6 +3383,7 @@ mod mutation_decode_tests {
         assert!(matches!(
             parse_column_value(
                 &mut reader,
+                ClientCapabilities::default(),
                 &column("CUR", ORA_TYPE_NUM_CURSOR, CS_FORM_IMPLICIT, 1)
             )
             .expect("cursor decode"),
@@ -3910,7 +3983,7 @@ mod borrowed_fetch_tests {
             // Find the second row's start by replaying the first row's consumption.
             let mut reader = TtcReader::new(&buffer);
             for c in &columns {
-                let _ = parse_column_value(&mut reader, c).unwrap();
+                let _ = parse_column_value(&mut reader, ClientCapabilities::default(), c).unwrap();
             }
             reader.position()
         }];
@@ -3922,7 +3995,9 @@ mod borrowed_fetch_tests {
                 let mut reader = TtcReader::new(&buffer[start..]);
                 columns
                     .iter()
-                    .map(|c| parse_column_value(&mut reader, c).unwrap())
+                    .map(|c| {
+                        parse_column_value(&mut reader, ClientCapabilities::default(), c).unwrap()
+                    })
                     .collect()
             })
             .collect();
@@ -3980,7 +4055,7 @@ mod borrowed_fetch_tests {
         let buffer = writer.into_bytes();
 
         let mut owned_reader = TtcReader::new(&buffer);
-        let owned = parse_column_value(&mut owned_reader, &column)
+        let owned = parse_column_value(&mut owned_reader, ClientCapabilities::default(), &column)
             .expect("owned decode")
             .expect("owned number should be non-null");
 
@@ -4044,7 +4119,10 @@ mod borrowed_fetch_tests {
         let mut owned_reader = TtcReader::new(&buffer);
         let owned = columns
             .iter()
-            .map(|column| parse_column_value(&mut owned_reader, column).expect("owned decode"))
+            .map(|column| {
+                parse_column_value(&mut owned_reader, ClientCapabilities::default(), column)
+                    .expect("owned decode")
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             owned[0].as_ref().and_then(QueryValue::as_rowid),
@@ -4165,8 +4243,14 @@ mod out_bind_boolean_regression_tests {
         let mut reader = TtcReader::new(&payload);
         let mut result = QueryResult::default();
 
-        parse_out_bind_row_data(&mut reader, &mut result, &bind_columns, &out_bind_indexes)
-            .expect("parse scalar BOOLEAN OUT bind");
+        parse_out_bind_row_data(
+            &mut reader,
+            ClientCapabilities::default(),
+            &mut result,
+            &bind_columns,
+            &out_bind_indexes,
+        )
+        .expect("parse scalar BOOLEAN OUT bind");
 
         assert_eq!(result.out_values, vec![(0, None)]);
     }
@@ -4185,8 +4269,14 @@ mod out_bind_boolean_regression_tests {
         let mut reader = TtcReader::new(&payload);
         let mut result = QueryResult::default();
 
-        parse_out_bind_row_data(&mut reader, &mut result, &bind_columns, &out_bind_indexes)
-            .expect("parse array BOOLEAN OUT bind");
+        parse_out_bind_row_data(
+            &mut reader,
+            ClientCapabilities::default(),
+            &mut result,
+            &bind_columns,
+            &out_bind_indexes,
+        )
+        .expect("parse array BOOLEAN OUT bind");
 
         assert_eq!(
             result.out_values,
@@ -4210,6 +4300,7 @@ mod out_bind_boolean_regression_tests {
 
         parse_returning_row_data(
             &mut reader,
+            ClientCapabilities::default(),
             &mut result,
             &bind_columns,
             &output_bind_indexes,
@@ -4323,8 +4414,14 @@ mod in_out_io_vector_tests {
 
         let mut reader = TtcReader::new(&payload);
         let mut result = QueryResult::default();
-        parse_out_bind_row_data(&mut reader, &mut result, &bind_columns, &out_bind_indexes)
-            .expect("parse IN OUT VARCHAR read-back");
+        parse_out_bind_row_data(
+            &mut reader,
+            ClientCapabilities::default(),
+            &mut result,
+            &bind_columns,
+            &out_bind_indexes,
+        )
+        .expect("parse IN OUT VARCHAR read-back");
 
         assert_eq!(
             result.out_values,
@@ -4424,9 +4521,14 @@ mod fuzz_regression_tests {
         let payload = [4u8, 0x25, 0x00, 0x00, 0x00];
         let mut reader = TtcReader::new(&payload);
         let mut result = QueryResult::default();
-        let err =
-            parse_out_bind_row_data(&mut reader, &mut result, &bind_columns, &out_bind_indexes)
-                .expect_err("oversized array OUT bind count must fail closed");
+        let err = parse_out_bind_row_data(
+            &mut reader,
+            ClientCapabilities::default(),
+            &mut result,
+            &bind_columns,
+            &out_bind_indexes,
+        )
+        .expect_err("oversized array OUT bind count must fail closed");
         assert!(
             matches!(
                 err,
