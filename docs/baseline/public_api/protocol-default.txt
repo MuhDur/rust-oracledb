@@ -1616,6 +1616,11 @@ pub oraclemcp_driver_cx_protocol::tls::wallet::WalletError::TooLarge
 pub oraclemcp_driver_cx_protocol::tls::wallet::WalletError::TooLarge::maximum_bytes: usize
 pub oraclemcp_driver_cx_protocol::tls::wallet::WalletError::UnsupportedFormat
 pub oraclemcp_driver_cx_protocol::tls::wallet::WalletError::UnsupportedFormat::format: &'static str
+pub oraclemcp_driver_cx_protocol::tls::wallet::WalletError::UnsupportedPbe
+pub oraclemcp_driver_cx_protocol::tls::wallet::WalletError::UnsupportedPbe::form: &'static str
+pub oraclemcp_driver_cx_protocol::tls::wallet::WalletError::UnsupportedPbe::oid: alloc::string::String
+pub oraclemcp_driver_cx_protocol::tls::wallet::WalletError::WrongPassword
+pub oraclemcp_driver_cx_protocol::tls::wallet::WalletError::WrongPassword::form: &'static str
 impl core::error::Error for oraclemcp_driver_cx_protocol::tls::wallet::WalletError
 pub fn oraclemcp_driver_cx_protocol::tls::wallet::WalletError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
 impl core::fmt::Debug for oraclemcp_driver_cx_protocol::tls::wallet::WalletError

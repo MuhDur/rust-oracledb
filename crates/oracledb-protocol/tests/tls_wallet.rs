@@ -166,13 +166,18 @@ fn encrypted_ewallet_pem_without_password_is_password_required() {
 }
 
 #[test]
-fn encrypted_ewallet_pem_wrong_password_is_typed_key_decrypt() {
+fn encrypted_ewallet_pem_wrong_password_is_typed() {
     let pem = read_fixture("ewallet_encrypted.pem");
     let err = parse_ewallet_pem(&pem, Some("not-the-password!"))
         .expect_err("wrong password must fail, never degrade to verify-only");
     assert!(
-        matches!(&err, WalletError::KeyDecrypt(_)),
-        "expected KeyDecrypt, got {err:?}"
+        matches!(
+            &err,
+            WalletError::WrongPassword {
+                form: "ewallet.pem"
+            }
+        ),
+        "expected WrongPassword, got {err:?}"
     );
     assert!(format!("{err}").contains("wallet_password"));
     assert_redacted(&err, "not-the-password!");
@@ -186,8 +191,8 @@ fn encrypted_ewallet_pem_scrypt_kdf_is_typed_unsupported() {
     let err = parse_ewallet_pem(&pem, Some(FIXTURE_WALLET_PASSWORD))
         .expect_err("scrypt KDF is not supported and must fail closed");
     assert!(
-        matches!(&err, WalletError::KeyDecrypt(_)),
-        "expected KeyDecrypt, got {err:?}"
+        matches!(&err, WalletError::UnsupportedPbe { form: "ewallet.pem", oid } if oid == "1.3.6.1.4.1.11591.4.11"),
+        "expected the scrypt OID, got {err:?}"
     );
     assert_redacted(&err, FIXTURE_WALLET_PASSWORD);
 }
@@ -249,13 +254,18 @@ fn ewallet_p12_without_password_is_password_required() {
 }
 
 #[test]
-fn ewallet_p12_wrong_password_is_typed_pkcs12_error() {
+fn ewallet_p12_wrong_password_is_typed() {
     let p12 = read_fixture("ewallet_orapki.p12");
     let err = parse_ewallet_p12(&p12, Some("not-the-password!"))
         .expect_err("wrong p12 password must fail");
     assert!(
-        matches!(&err, WalletError::Pkcs12(_)),
-        "expected Pkcs12, got {err:?}"
+        matches!(
+            &err,
+            WalletError::WrongPassword {
+                form: "ewallet.p12"
+            }
+        ),
+        "expected WrongPassword, got {err:?}"
     );
     assert_redacted(&err, "not-the-password!");
 }
@@ -459,8 +469,13 @@ fn synthetic_ewallet_3des_p12_wrong_password_fails_closed() {
     let err = parse_ewallet_p12(&p12, Some("not-the-password!"))
         .expect_err("wrong password must fail closed");
     assert!(
-        matches!(&err, WalletError::Pkcs12(_)),
-        "expected Pkcs12, got {err:?}"
+        matches!(
+            &err,
+            WalletError::WrongPassword {
+                form: "ewallet.p12"
+            }
+        ),
+        "expected WrongPassword, got {err:?}"
     );
     assert_redacted(&err, SYNTHETIC_WALLET_PASSWORD);
 }

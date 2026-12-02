@@ -26,8 +26,7 @@
 //! [`super::wallet::WalletError::Sso`] error rather than guessing):
 //!
 //! * `num3 == 0x35` single-DES outer sub-type and `num3 == 5` no-key sub-type.
-//! * Inner PKCS#12 PBE-with-SHA-and-3DES (`1.2.840.113549.1.12.1.3`) and
-//!   RC2 schemes.
+//! * Inner PKCS#12 RC2 schemes return [`WalletError::UnsupportedPbe`].
 //!
 //! Operators whose wallet hits an unsupported branch should convert it to
 //! `ewallet.pem` (fully supported, see [`super::wallet`]).
@@ -193,7 +192,7 @@ mod imp {
         data: &[u8],
         password: &[u8],
     ) -> Result<WalletContents, WalletError> {
-        crate::tls::pfx::parse_pfx(data, password)
+        crate::tls::pfx::parse_pfx(data, password, crate::tls::wallet::SSO_WALLET_FILE_NAME)
     }
 }
 

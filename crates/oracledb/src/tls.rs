@@ -597,7 +597,7 @@ pub(crate) fn resolve_tls_params(
 /// * `ewallet.p12` with no password and no `cwallet.sso` →
 ///   [`WalletError::PasswordRequired`].
 /// * a wrong password / unsupported cipher with no `cwallet.sso` → the reader's
-///   own typed [`WalletError::KeyDecrypt`] / [`WalletError::Pkcs12`].
+///   own typed wallet error.
 ///
 /// I/O and malformed-container errors are never treated as fallthrough-eligible;
 /// they are surfaced as-is (a broken primary wallet should not be silently
@@ -659,15 +659,14 @@ pub struct WalletResolution {
     pub fell_through: bool,
     /// Whether the attempted primary's failure was *fallthrough-eligible* — an
     /// unusable-but-present classification (unsupported cipher, or a wrong /
-    /// missing wallet password): `WalletError::{KeyDecrypt, Pkcs12,
-    /// PasswordRequired, UnsupportedFormat}`. An I/O or malformed-container
-    /// error is never eligible. `false` when there was no primary, or the
-    /// primary loaded cleanly.
+    /// missing wallet password, or a parser failure). I/O errors are terminal.
+    /// `false` when there was no primary or the primary loaded cleanly.
     pub fallthrough_eligible: bool,
 }
 
 /// Resolve which wallet file in `dir` wins the precedence chain and report the
 /// [`WalletResolution`] outcome, without exposing the parsed key material.
+/// A standalone `.p12` path selects that file exclusively.
 ///
 /// This is the public, drift-free accessor for the precedence the internal
 /// wallet loader applies. Both go through the same resolver, so the reported
@@ -700,9 +699,28 @@ fn resolve_wallet_inner(
     password: Option<&str>,
 ) -> Result<(WalletResolution, WalletContents), Error> {
     use oracledb_protocol::tls::wallet::{
-        p12_wallet_path, pem_wallet_path, read_ewallet_p12, read_ewallet_pem, read_wallet_file,
-        sso_wallet_path, WalletError,
+        p12_wallet_path, parse_ewallet_p12, pem_wallet_path, read_ewallet_p12, read_ewallet_pem,
+        read_wallet_file, sso_wallet_path, WalletError,
     };
+
+    if dir
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("p12"))
+        && !dir
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir())
+    {
+        let contents = parse_ewallet_p12(&read_wallet_file(dir)?, password)?;
+        return Ok((
+            WalletResolution {
+                chosen: WalletFile::P12,
+                attempted_primary: Some(WalletFile::P12),
+                fell_through: false,
+                fallthrough_eligible: false,
+            },
+            contents,
+        ));
+    }
 
     // Read + parse the auto-login cwallet.sso if present. `Ok(None)` = no sso
     // file; `Ok(Some(_))` = a usable auto-login wallet; `Err(_)` = an sso file
@@ -724,6 +742,8 @@ fn resolve_wallet_inner(
             e,
             WalletError::KeyDecrypt(_)
                 | WalletError::Pkcs12(_)
+                | WalletError::WrongPassword { .. }
+                | WalletError::UnsupportedPbe { .. }
                 | WalletError::PasswordRequired { .. }
                 | WalletError::UnsupportedFormat { .. }
         )
@@ -1527,7 +1547,7 @@ mod tests {
     fn unusable_p12_without_sso_preserves_original_typed_error() {
         // A2.2: with NO auto-login cwallet.sso to fall through to, the primary
         // wallet's original typed error is surfaced verbatim — a wrong password
-        // stays a typed Pkcs12 error, never rewritten to mention a fallthrough.
+        // stays a typed WrongPassword, never rewritten to mention a fallthrough.
         let dir = temp_wallet_dir("no-sso", &["ewallet_orapki.p12"]);
         let err = load_wallet(&dir, Some("not-the-password!"))
             .expect_err("wrong p12 password with no sso must fail closed");
@@ -1539,9 +1559,11 @@ mod tests {
         assert!(
             matches!(
                 &wallet_err,
-                oracledb_protocol::tls::wallet::WalletError::Pkcs12(_)
+                oracledb_protocol::tls::wallet::WalletError::WrongPassword {
+                    form: "ewallet.p12"
+                }
             ),
-            "expected the original typed Pkcs12 error, got {wallet_err:?}"
+            "expected the original typed WrongPassword, got {wallet_err:?}"
         );
         // The preserved error must NOT leak the password nor reference the
         // fallthrough / auto-login machinery (it is the reader's own message).

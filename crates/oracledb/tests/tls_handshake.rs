@@ -24,7 +24,7 @@ use asupersync::Cx;
 extern crate oraclemcp_driver_cx as oracledb;
 
 use oracledb_protocol::net::EasyConnect;
-use oracledb_protocol::tls::wallet::parse_ewallet_pem;
+use oracledb_protocol::tls::wallet::{parse_ewallet_pem, WalletError};
 use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256, RSA_PSS_2048_8192_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::{
@@ -1132,10 +1132,11 @@ type SyntheticMtlsRecordingServer = (
 /// chain rustls observed after it completed the handshake. This makes the
 /// positive mTLS test prove more than successful config construction: the peer
 /// verified and actually received the wallet identity on the wire.
-fn spawn_synthetic_mtls_server_recording_client_cert() -> SyntheticMtlsRecordingServer {
+fn spawn_synthetic_mtls_server_recording_client_cert(
+    config: Arc<ServerConfig>,
+) -> SyntheticMtlsRecordingServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    let config = synthetic_server_config(true);
     let (client_chain_tx, client_chain_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener.accept() {
@@ -1348,8 +1349,20 @@ fn synthetic_tcps_mutual_tls_presents_wallet_client_cert() {
     // the synthetic CA; the client presents the synthetic identity from the
     // combined ewallet.pem+ca.pem wallet. Full mutual handshake + echo, then
     // assert rustls on the server actually observed that identity.
-    let (port, client_chain_rx, server) = spawn_synthetic_mtls_server_recording_client_cert();
-    let params = synthetic_mtls_params(SYNTHETIC_CN);
+    let (chain, _) = synthetic_server_identity();
+    assert_wallet_mtls(
+        synthetic_mtls_params(SYNTHETIC_CN),
+        synthetic_server_config(true),
+        &chain[0],
+    );
+}
+
+fn assert_wallet_mtls(
+    params: TlsParams,
+    config: Arc<ServerConfig>,
+    expected_leaf: &CertificateDer<'_>,
+) {
+    let (port, client_chain_rx, server) = spawn_synthetic_mtls_server_recording_client_cert(config);
     let desc = descriptor(port);
 
     let rt = io_runtime();
@@ -1378,12 +1391,6 @@ fn synthetic_tcps_mutual_tls_presents_wallet_client_cert() {
         Some(ProtocolVersion::TLSv1_3),
         "the default rustls client/server configurations must negotiate TLS 1.3"
     );
-    let expected_leaf = rustls_pemfile_certs(&mut std::io::BufReader::new(
-        &synthetic_fixture("ewallet.pem")[..],
-    ))
-    .into_iter()
-    .next()
-    .expect("synthetic ewallet.pem carries its client leaf");
     assert_eq!(
         client_chain.first().map(Vec::as_slice),
         Some(expected_leaf.as_ref()),
@@ -1653,6 +1660,218 @@ fn c3_mock_iam_token_over_plaintext_refused_before_io() {
 /// (see `scripts/gen_test_wallets.sh`).
 const SYNTHETIC_WALLET_PASSWORD: &str = "oracle-test-wallet-16";
 
+// Each directory contains only the named form. A peer with an independently
+// configured trust anchor records the client leaf after exchanging TLS data.
+fn assert_wallet_form_handshakes(source: &str, filename: &str, password: Option<&str>) {
+    let dir = tempfile::tempdir().expect("create isolated wallet directory");
+    let path = dir.path().join(filename);
+    let (config, expected_leaf, dn) = if filename == "cwallet.sso" {
+        std::fs::write(&path, fixture(source)).expect("write synthetic auto-login wallet");
+        let (chain, key) = fixture_server_credentials();
+        let leaf = chain[0].clone();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(chain[1].clone())
+            .expect("add ExampleDB fixture CA");
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .expect("build ExampleDB client verifier");
+        let config = ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(chain, key)
+            .expect("configure ExampleDB mTLS server");
+        (Arc::new(config), leaf, SERVER_CRT_DN)
+    } else {
+        let mut bytes = synthetic_fixture(source);
+        if filename == "ewallet.pem" {
+            bytes.extend(synthetic_fixture("ca.pem"));
+        }
+        std::fs::write(&path, bytes).expect("write synthetic wallet");
+        let (chain, _) = synthetic_server_identity();
+        (
+            synthetic_server_config(true),
+            chain[0].clone(),
+            SYNTHETIC_DN,
+        )
+    };
+    let location = if filename == "standalone.p12" {
+        &path
+    } else {
+        dir.path()
+    };
+    let params = tls::resolve_tls_params(
+        &descriptor(0),
+        location.to_str(),
+        password,
+        true,
+        Some(dn),
+        false,
+    )
+    .expect("the selected wallet alone must load");
+    assert_wallet_mtls(params, config, &expected_leaf);
+}
+
+#[test]
+fn wallet_sso_autologin_synthetic() {
+    assert_wallet_form_handshakes("cwallet.sso", "cwallet.sso", None);
+}
+
+#[test]
+fn wallet_p12_legacy_3des_without_sso() {
+    assert_wallet_form_handshakes(
+        "ewallet_3des_openssl.p12",
+        "ewallet.p12",
+        Some(SYNTHETIC_WALLET_PASSWORD),
+    );
+}
+
+#[test]
+fn wallet_p12_pbes2_aes256_without_sso() {
+    assert_wallet_form_handshakes(
+        "ewallet.p12",
+        "ewallet.p12",
+        Some(SYNTHETIC_WALLET_PASSWORD),
+    );
+}
+
+#[test]
+fn wallet_pem_unencrypted() {
+    assert_wallet_form_handshakes("ewallet.pem", "ewallet.pem", None);
+}
+
+#[test]
+fn wallet_pem_encrypted_pkcs8_pbes2() {
+    assert_wallet_form_handshakes(
+        "ewallet_encrypted.pem",
+        "ewallet.pem",
+        Some(SYNTHETIC_WALLET_PASSWORD),
+    );
+}
+
+#[test]
+fn wallet_pem_encrypted_legacy_pbe() {
+    assert_wallet_form_handshakes(
+        "ewallet_pkcs8_3des.pem",
+        "ewallet.pem",
+        Some(SYNTHETIC_WALLET_PASSWORD),
+    );
+}
+
+#[test]
+fn wallet_standalone_p12_explicit_path() {
+    assert_wallet_form_handshakes(
+        "ewallet.p12",
+        "standalone.p12",
+        Some(SYNTHETIC_WALLET_PASSWORD),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wallet_standalone_p12_refuses_symlink() {
+    let dir = tempfile::tempdir().expect("create isolated wallet directory");
+    let path = dir.path().join("standalone.p12");
+    let target = dir.path().join("identity");
+    std::fs::write(&target, synthetic_fixture("ewallet.p12")).expect("write synthetic wallet");
+    std::os::unix::fs::symlink(target, &path).expect("link wallet");
+    let err = tls::resolve_wallet(&path, Some(SYNTHETIC_WALLET_PASSWORD))
+        .expect_err("explicit path must use the regular-file reader");
+    assert!(matches!(
+        err,
+        Error::Wallet(WalletError::NotRegularFile { .. })
+    ));
+}
+
+#[test]
+fn wallet_wrong_password_names_form() {
+    for (source, form) in [
+        ("ewallet.p12", "ewallet.p12"),
+        ("ewallet_3des_openssl.p12", "ewallet.p12"),
+        ("ewallet_encrypted.pem", "ewallet.pem"),
+        ("ewallet_pkcs8_3des.pem", "ewallet.pem"),
+    ] {
+        let dir = tempfile::tempdir().expect("create isolated wallet directory");
+        std::fs::write(dir.path().join(form), synthetic_fixture(source))
+            .expect("write encrypted fixture");
+        let err = tls::resolve_wallet(dir.path(), Some("wrong-password"))
+            .expect_err("refuse incorrect password");
+        assert!(
+            matches!(err, Error::Wallet(WalletError::WrongPassword { form: actual }) if actual == form),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains(form), "{err:?}");
+    }
+}
+
+#[test]
+fn wallet_rc2_pbe_refused_names_oid() {
+    let dir = tempfile::tempdir().expect("create isolated wallet directory");
+    std::fs::write(
+        dir.path().join("ewallet.p12"),
+        synthetic_fixture("ewallet_rc2_40.p12"),
+    )
+    .expect("write RC2 fixture");
+    let err =
+        tls::resolve_wallet(dir.path(), Some(SYNTHETIC_WALLET_PASSWORD)).expect_err("refuse RC2");
+    let message = err.to_string();
+    assert!(
+        matches!(&err, Error::Wallet(WalletError::UnsupportedPbe { form: "ewallet.p12", oid }) if oid == "1.2.840.113549.1.12.1.6"),
+        "{err:?}"
+    );
+    assert!(
+        message.contains("ewallet.p12") && message.contains("1.2.840.113549.1.12.1.6"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn wallet_no_fallback_to_password_auth() {
+    let dir = tempfile::tempdir().expect("create isolated wallet directory");
+    let path = dir.path().join("standalone.p12");
+    std::fs::write(&path, synthetic_fixture("ewallet.p12")).expect("write explicit wallet");
+    std::fs::write(dir.path().join("cwallet.sso"), fixture("cwallet.sso"))
+        .expect("write sibling wallet");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    listener
+        .set_nonblocking(true)
+        .expect("use nonblocking accept");
+    let port = listener.local_addr().expect("listener address").port();
+    let identity = ClientIdentity::new("wallet-form", "host", "user", "term", "rust")
+        .expect("valid synthetic identity");
+    let options = ConnectOptions::new(
+        format!("(DESCRIPTION=(CONNECT_TIMEOUT=1)(ADDRESS=(PROTOCOL=tcps)(HOST=127.0.0.1)(PORT={port}))(CONNECT_DATA=(SERVICE_NAME=fixture)))"),
+        "user",
+        "db-password",
+        identity,
+    )
+    .with_wallet_location(path.to_str().expect("UTF-8 wallet location"))
+    .with_wallet_password("wrong-password");
+    let err = connect_must_fail(
+        BlockingConnection::connect(options),
+        "wallet must fail before network I/O",
+    );
+    let cause = match &err {
+        Error::ConnectPhase { source, .. } => source.as_ref(),
+        other => other,
+    };
+    assert!(
+        matches!(
+            cause,
+            Error::Wallet(WalletError::WrongPassword {
+                form: "ewallet.p12"
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("wallet refusal must precede TCP connect")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 /// An mTLS client wallet that MERGES the identity decrypted from the synthetic
 /// legacy-3DES `ewallet_3des_openssl.p12` (A2.1) with the synthetic CA trust
 /// anchor from `ca.pem`. Exercising a handshake with it proves the decrypted
@@ -1723,15 +1942,20 @@ fn a23_mtls_handshake_with_decrypted_3des_p12_identity() {
 fn a23_undecryptable_3des_wallet_preserves_typed_error_no_fallthrough() {
     // Handshake-input negative control: a wrong wallet password against the
     // legacy-3DES p12 (with no cwallet.sso to fall through to) must surface the
-    // parser's own typed `Pkcs12` error verbatim — redacted, and never rewritten
+    // parser's own typed password error verbatim — redacted, and never rewritten
     // to mention the auto-login fallthrough.
     use oracledb_protocol::tls::wallet::{parse_ewallet_p12, WalletError};
     let p12 = synthetic_fixture("ewallet_3des_openssl.p12");
     let err = parse_ewallet_p12(&p12, Some("not-the-password!"))
         .expect_err("a wrong wallet password must fail closed");
     assert!(
-        matches!(&err, WalletError::Pkcs12(_)),
-        "expected the original typed Pkcs12 error, got {err:?}"
+        matches!(
+            &err,
+            WalletError::WrongPassword {
+                form: "ewallet.p12"
+            }
+        ),
+        "expected the original typed wallet password error, got {err:?}"
     );
     for rendered in [format!("{err}"), format!("{err:?}")] {
         assert!(
@@ -1748,7 +1972,6 @@ fn a23_undecryptable_3des_wallet_preserves_typed_error_no_fallthrough() {
             "the preserved error must not mention the fallthrough: {rendered}"
         );
     }
-    eprintln!("[A2.3] undecryptable 3DES wallet preserved its typed Pkcs12 error (no fallthrough)");
 }
 
 // ---------------------------------------------------------------------------

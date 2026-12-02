@@ -35,6 +35,20 @@ to Oracle, whose official driver now lives at [`oracledb`](https://crates.io/cra
 This crate stays published for provenance and pinned users but won't get further
 development — for new work, use Oracle's official driver.
 
+## TCPS wallets
+
+Set `ConnectOptions::with_wallet_location` to a wallet directory or a standalone
+`.p12` file. In a directory, the driver tries `ewallet.pem` first, then
+`ewallet.p12` when a wallet password is supplied, then auto-login `cwallet.sso`.
+A usable SSO wallet can also supply the identity when the primary wallet cannot
+be decrypted. An explicit `.p12` path selects only that file.
+
+Use `with_wallet_password` for PKCS#12 files and encrypted PKCS#8 PEM keys.
+Both accept PBES2/PBKDF2 with AES-CBC and legacy PKCS#12 SHA1/3DES. Unsupported
+encryption reports the wallet form and algorithm OID. Unencrypted PEM and
+auto-login SSO need no wallet password. A wallet error stops the connection
+before database authentication.
+
 ## License
 
 Dual-licensed under [Apache-2.0](LICENSE-APACHE) OR [MIT](LICENSE-MIT) at your option.

@@ -81,11 +81,11 @@ python-oracledb thin loads (`transport.pyx::create_ssl_context`). The reader
 - if an (unencrypted PKCS#8 / PKCS#1 / SEC1) `PRIVATE KEY` block is also
   present, uses the certs + key as the **client identity for mTLS**,
 - decrypts a PKCS#8 `ENCRYPTED PRIVATE KEY` block with the supplied
-  `wallet_password` (PBES2 / PBKDF2-HMAC-SHA1/SHA256 / AES-CBC — the scheme
-  ADB wallet downloads and `openssl pkcs8 -topk8` emit). A missing password
-  yields a typed `PasswordRequired` error; a wrong password or unsupported
-  scheme (scrypt, legacy `Proc-Type: 4,ENCRYPTED`) yields a typed `KeyDecrypt`
-  error — never a silent verify-only downgrade.
+  `wallet_password` using PBES2 / PBKDF2-HMAC-SHA1/SHA256 / AES-CBC or
+  PKCS#12 SHA1/3DES. Missing and incorrect passwords yield `PasswordRequired`
+  and `WrongPassword` respectively. `UnsupportedPbe` identifies an unsupported
+  algorithm by OID. Traditional OpenSSL PEM-level encryption with
+  `Proc-Type: 4,ENCRYPTED` yields `KeyDecrypt`.
 
 A wallet with no private key is **verify-only** (the common server-verification
 case) — e.g. a PEM containing just the CA certificate.
@@ -102,8 +102,11 @@ and Autonomous Database wallet zips ship. `parse_ewallet_p12` /
 - the wallet password is **required** — without it the loader fails closed
   with a typed `PasswordRequired` remediation (Oracle p12 wallets are always
   password-protected);
-- legacy PBE-SHA1-3DES / RC2 wallets return a typed `Pkcs12` error naming the
-  unsupported OID (re-export the wallet with a modern cipher).
+- legacy PKCS#12 PBE-SHA1-3DES is supported. RC2 yields `UnsupportedPbe`
+  with the wallet form and OID.
+
+`with_wallet_location` also accepts an explicit standalone `.p12` path.
+That file supplies the wallet even when its directory contains other forms.
 
 Proven against a **real `orapki` 23.26-generated wallet** (see §5).
 
@@ -122,12 +125,12 @@ standard PKCS#12. Ported from the open-source
 - Inner PKCS#12 with the **PBES2 / PBKDF2 / AES-CBC** scheme (modern AES
   wallets): salt, IV, iteration count, key length and PRF (HMAC-SHA256 /
   HMAC-SHA1) are all read from the wallet. Both unencrypted `keyBag` and
-  PBES2-shrouded key bags are decrypted.
+  shrouded key bags are supported, including PKCS#12 SHA1/3DES.
 
 **Not implemented** (returns an explicit error — never a silent wrong answer):
 
 - `num3 == 0x35` single-DES and `num3 == 5` no-key outer sub-types,
-- inner PKCS#12 PBE-with-SHA-and-3DES (`…12.1.3`) and RC2 schemes.
+- inner PKCS#12 RC2 schemes.
 
 If a wallet hits an unsupported branch, **convert it to `ewallet.pem`** (which is
 fully supported): `orapki wallet pkcs12_to_pem` or export from the wallet tool.

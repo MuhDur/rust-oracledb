@@ -1,4 +1,4 @@
-//! Minimal PKCS#12 (PFX) reader — only the PBES2/PBKDF2/AES-CBC scheme.
+//! PKCS#12 (PFX) reader for PBES2/AES-CBC and PKCS#12 SHA1/3DES.
 //!
 //! This is intentionally narrow: it understands exactly the structure modern
 //! Oracle wallets (`ewallet.p12`, and the PKCS#12 embedded in `cwallet.sso`)
@@ -8,9 +8,9 @@
 //! and legacy PKCS#12 `pbeWithSHAAnd3-KeyTripleDES-CBC` (`1.2.840.113549.1.12.1.3`)
 //! are supported; RC2 and other legacy schemes return an explicit typed error.
 //!
-//! The same PBES2 machinery also decrypts standalone PKCS#8
+//! The same PBE machinery also decrypts standalone PKCS#8
 //! `EncryptedPrivateKeyInfo` blocks (the `ENCRYPTED PRIVATE KEY` PEM block in
-//! an ADB-style `ewallet.pem`) via [`decrypt_encrypted_private_key_info`].
+//! an ADB-style `ewallet.pem`) via [`decrypt_pem_private_key_info`].
 //!
 //! Ported from go-ora `v3/configurations/wallet.go` + `wallet_algo.go`.
 
@@ -38,7 +38,40 @@ fn p12(msg: impl Into<String>) -> WalletError {
     WalletError::Pkcs12(msg.into())
 }
 
-/// Decrypt a PKCS#8 `EncryptedPrivateKeyInfo` (RFC 5958) — the DER inside an
+#[derive(Clone, Copy)]
+struct WalletPassword<'a> {
+    bytes: &'a [u8],
+    form: &'static str,
+}
+
+impl WalletPassword<'_> {
+    fn unsupported(self, oid: ObjectIdentifier) -> WalletError {
+        WalletError::UnsupportedPbe {
+            form: self.form,
+            oid: oid.to_string(),
+        }
+    }
+
+    fn wrong_password(self) -> WalletError {
+        WalletError::WrongPassword { form: self.form }
+    }
+}
+
+pub(super) fn decrypt_pem_private_key_info(
+    der: &[u8],
+    password: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    let password = WalletPassword {
+        bytes: password,
+        form: super::wallet::PEM_WALLET_FILE_NAME,
+    };
+    decrypt_encrypted_private_key_info(der, password).map_err(|error| match error {
+        WalletError::Pkcs12(msg) => WalletError::KeyDecrypt(msg),
+        other => other,
+    })
+}
+
+/// Decrypt a PKCS#8 `EncryptedPrivateKeyInfo` — the DER inside an
 /// `ENCRYPTED PRIVATE KEY` PEM block — returning the plaintext PKCS#8
 /// `PrivateKeyInfo` DER.
 ///
@@ -48,47 +81,32 @@ fn p12(msg: impl Into<String>) -> WalletError {
 ///   encryptedData      OCTET STRING }
 /// ```
 ///
-/// Only the PBES2 / PBKDF2 (HMAC-SHA1 or HMAC-SHA256) / AES-CBC scheme is
-/// supported — the scheme `openssl pkcs8 -topk8` and Oracle wallet exports
-/// emit. Anything else (scrypt, legacy PBES1, 3DES/RC2) returns a typed
-/// [`WalletError::KeyDecrypt`] naming the unsupported OID.
-pub(super) fn decrypt_encrypted_private_key_info(
+/// Both PEM and PKCS#12 shrouded key bags contain this structure.
+fn decrypt_encrypted_private_key_info(
     der_bytes: &[u8],
-    password: &[u8],
+    password: WalletPassword<'_>,
 ) -> Result<Vec<u8>, WalletError> {
-    let map_err = |e: WalletError| match e {
-        WalletError::Pkcs12(msg) => WalletError::KeyDecrypt(msg),
-        other => other,
-    };
-    let mut root = into_seq(der_bytes).map_err(map_err)?;
-    let (tag, epki_body) = read_tlv(&mut root).map_err(map_err)?;
+    let mut root = into_seq(der_bytes)?;
+    let (tag, epki_body) = read_tlv(&mut root)?;
     if tag != Tag::Sequence {
-        return Err(WalletError::KeyDecrypt(
-            "EncryptedPrivateKeyInfo: expected SEQUENCE".to_string(),
-        ));
+        return Err(p12("EncryptedPrivateKeyInfo: expected SEQUENCE"));
     }
-    let mut epki = into_seq(epki_body).map_err(map_err)?;
-    let (alg_tag, alg_body) = read_tlv(&mut epki).map_err(map_err)?;
+    let mut epki = into_seq(epki_body)?;
+    let (alg_tag, alg_body) = read_tlv(&mut epki)?;
     if alg_tag != Tag::Sequence {
-        return Err(WalletError::KeyDecrypt(
-            "EncryptedPrivateKeyInfo: expected AlgorithmIdentifier".to_string(),
-        ));
+        return Err(p12("EncryptedPrivateKeyInfo: expected AlgorithmIdentifier"));
     }
-    let (key, iv) = derive_pbes2_params(alg_body, password).map_err(map_err)?;
-    let (ct_tag, ct) = read_tlv(&mut epki).map_err(map_err)?;
+    let material = derive_content_encryption(alg_body, password)?;
+    let (ct_tag, ct) = read_tlv(&mut epki)?;
     if ct_tag != Tag::OctetString {
-        return Err(WalletError::KeyDecrypt(
-            "EncryptedPrivateKeyInfo: expected encrypted OCTET STRING".to_string(),
+        return Err(p12(
+            "EncryptedPrivateKeyInfo: expected encrypted OCTET STRING",
         ));
     }
-    aes_cbc_decrypt(&key, &iv, ct).map_err(|e| match e {
-        // A padding failure after a successful parse almost always means the
-        // password is wrong; say so instead of leaking a bare crypto error.
-        WalletError::Pkcs12(msg) => WalletError::KeyDecrypt(format!(
-            "{msg} (wrong wallet_password, or corrupted key material)"
-        )),
-        other => other,
-    })
+    let plaintext = decrypt_ciphertext(material, ct, password.form)?;
+    // CBC padding alone can be valid with an incorrect password.
+    pkcs8::PrivateKeyInfo::from_der(&plaintext).map_err(|_| password.wrong_password())?;
+    Ok(plaintext)
 }
 
 fn read_oid(reader: &mut SliceReader<'_>) -> Result<ObjectIdentifier, WalletError> {
@@ -111,7 +129,15 @@ fn into_seq<'a>(bytes: &'a [u8]) -> Result<SliceReader<'a>, WalletError> {
 }
 
 /// Top-level entry: parse a PFX and extract certs + key.
-pub(super) fn parse_pfx(data: &[u8], password: &[u8]) -> Result<WalletContents, WalletError> {
+pub(super) fn parse_pfx(
+    data: &[u8],
+    password: &[u8],
+    form: &'static str,
+) -> Result<WalletContents, WalletError> {
+    let password = WalletPassword {
+        bytes: password,
+        form,
+    };
     let mut root = into_seq(data)?;
     // PFX ::= SEQUENCE { version INTEGER, authSafe ContentInfo, macData OPTIONAL }
     let (tag, pfx_body) = read_tlv(&mut root)?;
@@ -217,7 +243,7 @@ fn read_content_info_data<'a>(
 ///   encryptedContent [0] IMPLICIT OCTET STRING }
 fn decrypt_encrypted_data(
     ctx: &mut SliceReader<'_>,
-    password: &[u8],
+    password: WalletPassword<'_>,
 ) -> Result<Vec<u8>, WalletError> {
     let (tag, ed_body) = read_tlv(ctx)?;
     if tag != Tag::Sequence {
@@ -246,7 +272,12 @@ fn decrypt_encrypted_data(
     if !ctag.is_context_specific() {
         return Err(p12("encryptedContent: expected [0] IMPLICIT"));
     }
-    decrypt_ciphertext(material, enc_content)
+    let plaintext = decrypt_ciphertext(material, enc_content, password.form)?;
+    let mut contents = into_seq(&plaintext)?;
+    if !matches!(read_tlv(&mut contents), Ok((Tag::Sequence, _))) || !contents.is_finished() {
+        return Err(password.wrong_password());
+    }
+    Ok(plaintext)
 }
 
 #[derive(Clone, Copy)]
@@ -262,23 +293,27 @@ struct DerivedEncryption {
 }
 
 /// CBC-decrypt `ct` with the derived key/IV, dispatching on the content cipher.
-fn decrypt_ciphertext(material: DerivedEncryption, ct: &[u8]) -> Result<Vec<u8>, WalletError> {
+fn decrypt_ciphertext(
+    material: DerivedEncryption,
+    ct: &[u8],
+    form: &'static str,
+) -> Result<Vec<u8>, WalletError> {
     match material.cipher {
-        ContentCipher::AesCbc => aes_cbc_decrypt(&material.key, &material.iv, ct),
-        ContentCipher::TripleDesCbc => des_ede3_cbc_decrypt(&material.key, &material.iv, ct),
+        ContentCipher::AesCbc => aes_cbc_decrypt(&material.key, &material.iv, ct, form),
+        ContentCipher::TripleDesCbc => des_ede3_cbc_decrypt(&material.key, &material.iv, ct, form),
     }
 }
 
 /// Parse a content-encryption `AlgorithmIdentifier` and derive key + IV.
 fn derive_content_encryption(
     alg_body: &[u8],
-    password: &[u8],
+    password: WalletPassword<'_>,
 ) -> Result<DerivedEncryption, WalletError> {
     let mut alg = into_seq(alg_body)?;
     let algo = read_oid(&mut alg)?;
     let oid = algo.to_string();
     if oid == OID_PBES2 {
-        let (key, iv) = derive_pbes2_params(alg_body, password)?;
+        let (key, iv) = derive_pbes2_params(&mut alg, password)?;
         return Ok(DerivedEncryption {
             key,
             iv,
@@ -290,38 +325,24 @@ fn derive_content_encryption(
         if tag != Tag::Sequence {
             return Err(p12("PKCS#12 PBE params: expected SEQUENCE"));
         }
-        let (key, iv) = derive_pkcs12_pbe_sha1_3des(password, params)?;
+        let (key, iv) = derive_pkcs12_pbe_sha1_3des(password.bytes, params)?;
         return Ok(DerivedEncryption {
             key,
             iv,
             cipher: ContentCipher::TripleDesCbc,
         });
     }
-    Err(p12(format!(
-        "unsupported PFX encryption algorithm {algo}; supported: PBES2 (PBKDF2 + AES-CBC) \
-         and PKCS#12 PBE-SHA1-3DES ({OID_PKCS12_PBE_SHA1_3DES}) — re-export with a modern \
-         cipher if this is RC2 or another legacy scheme"
-    )))
+    Err(password.unsupported(algo))
 }
 
 /// Parse the PBES2 AlgorithmIdentifier and derive (key, iv).
 ///
 /// algId.algorithm == PBES2; params ::= SEQUENCE { keyDerivationFunc, encScheme }.
 fn derive_pbes2_params(
-    alg_body: &[u8],
-    password: &[u8],
+    alg: &mut SliceReader<'_>,
+    password: WalletPassword<'_>,
 ) -> Result<(Vec<u8>, Vec<u8>), WalletError> {
-    let mut alg = into_seq(alg_body)?;
-    let algo = read_oid(&mut alg)?;
-    if algo.to_string() != OID_PBES2 {
-        return Err(p12(format!(
-            "unsupported PFX encryption algorithm {algo}; only PBES2 \
-             (PBKDF2 + AES-CBC) is supported — re-export the wallet with a \
-             modern (AES) cipher, e.g. `orapki wallet create` 19c+ or \
-             `openssl pkcs12 -export`"
-        )));
-    }
-    let (tag, params) = read_tlv(&mut alg)?;
+    let (tag, params) = read_tlv(alg)?;
     if tag != Tag::Sequence {
         return Err(p12("PBES2 params: expected SEQUENCE"));
     }
@@ -341,7 +362,7 @@ fn derive_pbes2_params(
     let mut kdf = into_seq(kdf_body)?;
     let kdf_oid = read_oid(&mut kdf)?;
     if kdf_oid.to_string() != OID_PBKDF2 {
-        return Err(p12(format!("unsupported KDF {kdf_oid}; only PBKDF2")));
+        return Err(password.unsupported(kdf_oid));
     }
     let (tag, pbkdf2_params) = read_tlv(&mut kdf)?;
     if tag != Tag::Sequence {
@@ -372,7 +393,7 @@ fn derive_pbes2_params(
             prf = match prf_oid.to_string().as_str() {
                 OID_HMAC_SHA256 => PrfHash::Sha256,
                 OID_HMAC_SHA1 => PrfHash::Sha1,
-                other => return Err(p12(format!("unsupported PBKDF2 PRF {other}"))),
+                _ => return Err(password.unsupported(prf_oid)),
             };
         }
     }
@@ -384,11 +405,7 @@ fn derive_pbes2_params(
         OID_AES128_CBC => 16,
         OID_AES192_CBC => 24,
         OID_AES256_CBC => 32,
-        other => {
-            return Err(p12(format!(
-                "unsupported PBES2 cipher {other}; only AES-CBC"
-            )))
-        }
+        _ => return Err(password.unsupported(enc_oid)),
     };
     let (tag, iv) = read_tlv(&mut enc)?;
     if tag != Tag::OctetString {
@@ -412,7 +429,7 @@ fn derive_pbes2_params(
         Some(specified) => specified,
         None => derived_key_len,
     };
-    let key = pbkdf2_derive(password, salt, iterations, key_len, prf)?;
+    let key = pbkdf2_derive(password.bytes, salt, iterations, key_len, prf)?;
     Ok((key, iv.to_vec()))
 }
 
@@ -465,7 +482,12 @@ fn pbkdf2_derive(
     Ok(out)
 }
 
-fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, WalletError> {
+fn aes_cbc_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    ct: &[u8],
+    form: &'static str,
+) -> Result<Vec<u8>, WalletError> {
     use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
     let mut buf = ct.to_vec();
     macro_rules! run {
@@ -474,7 +496,7 @@ fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, WalletEr
             let dec = Dec::new_from_slices(key, iv).map_err(|e| p12(format!("AES init: {e}")))?;
             let pt = dec
                 .decrypt_padded_mut::<Pkcs7>(&mut buf)
-                .map_err(|e| p12(format!("AES decrypt/unpad: {e}")))?;
+                .map_err(|_| WalletError::WrongPassword { form })?;
             Ok(pt.to_vec())
         }};
     }
@@ -488,7 +510,12 @@ fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, WalletEr
 
 /// 3DES-EDE (three-key) CBC decrypt with PKCS#7 unpadding — the cipher behind
 /// PKCS#12 `pbeWithSHAAnd3-KeyTripleDES-CBC`. Key is 24 bytes, IV 8 bytes.
-fn des_ede3_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, WalletError> {
+fn des_ede3_cbc_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    ct: &[u8],
+    form: &'static str,
+) -> Result<Vec<u8>, WalletError> {
     use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
     if key.len() != 24 {
         return Err(p12(format!("bad 3DES key length {}", key.len())));
@@ -501,7 +528,7 @@ fn des_ede3_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, Wal
     let dec = Dec::new_from_slices(key, iv).map_err(|e| p12(format!("3DES init: {e}")))?;
     let pt = dec
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|e| p12(format!("3DES decrypt/unpad: {e}")))?;
+        .map_err(|_| WalletError::WrongPassword { form })?;
     Ok(pt.to_vec())
 }
 
@@ -639,7 +666,7 @@ fn pkcs12_add_block(block: &mut [u8], b: &[u8]) {
 /// SafeBag ::= SEQUENCE { bagId OID, bagValue [0] EXPLICIT, bagAttributes OPTIONAL }
 fn read_safe_contents(
     data: &[u8],
-    password: &[u8],
+    password: WalletPassword<'_>,
     out: &mut WalletContents,
 ) -> Result<(), WalletError> {
     let mut reader = into_seq(data)?;
@@ -671,23 +698,7 @@ fn read_safe_contents(
                 // PBES2/AES (modern wallets) and PKCS#12 PBE-SHA1-3DES (legacy
                 // `openssl -keypbe PBE-SHA1-3DES` / stock OCI ADB) are both
                 // supported; other schemes return an explicit error.
-                let mut bv = into_seq(value)?;
-                let (epki_tag, epki_body) = read_tlv(&mut bv)?;
-                if epki_tag != Tag::Sequence {
-                    continue;
-                }
-                let mut epki = into_seq(epki_body)?;
-                let (alg_tag, alg_body) = read_tlv(&mut epki)?;
-                if alg_tag != Tag::Sequence {
-                    return Err(p12("shrouded key: expected AlgorithmIdentifier"));
-                }
-                let material = derive_content_encryption(alg_body, password)?;
-                let (ct_tag, ct) = read_tlv(&mut epki)?;
-                if ct_tag != Tag::OctetString {
-                    return Err(p12("shrouded key: expected encrypted OCTET STRING"));
-                }
-                let pkcs8 = decrypt_ciphertext(material, ct)?;
-                out.client_private_key = Some(pkcs8);
+                out.client_private_key = Some(decrypt_encrypted_private_key_info(value, password)?);
             }
             OID_CERT_BAG => {
                 // bagValue [0] EXPLICIT wraps a CertBag SEQUENCE; unwrap it.

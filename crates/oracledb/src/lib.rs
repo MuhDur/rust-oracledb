@@ -2645,8 +2645,8 @@ impl ConnectOptions {
         self
     }
 
-    /// Set the TCPS wallet directory (`wallet_location` /
-    /// `MY_WALLET_DIRECTORY`). Only used for TCPS connections.
+    /// Set the TCPS wallet location to a wallet directory or a standalone
+    /// PKCS#12 (`.p12`) file. Only used for TCPS connections.
     #[must_use]
     pub fn with_wallet_location(mut self, location: impl Into<String>) -> Self {
         self.wallet_location = Some(location.into());

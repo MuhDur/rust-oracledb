@@ -1823,8 +1823,8 @@ oracledb-protocol	crates/oracledb-protocol/src/tls/mod.rs	pub mod dn;
 oracledb-protocol	crates/oracledb-protocol/src/tls/mod.rs	pub mod sni;
 oracledb-protocol	crates/oracledb-protocol/src/tls/mod.rs	pub mod sso;
 oracledb-protocol	crates/oracledb-protocol/src/tls/mod.rs	pub mod wallet;
-oracledb-protocol	crates/oracledb-protocol/src/tls/pfx.rs	pub(super) fn decrypt_encrypted_private_key_info(
-oracledb-protocol	crates/oracledb-protocol/src/tls/pfx.rs	pub(super) fn parse_pfx(data: &[u8], password: &[u8]) -> Result<WalletContents, WalletError> {
+oracledb-protocol	crates/oracledb-protocol/src/tls/pfx.rs	pub(super) fn decrypt_pem_private_key_info(
+oracledb-protocol	crates/oracledb-protocol/src/tls/pfx.rs	pub(super) fn parse_pfx(
 oracledb-protocol	crates/oracledb-protocol/src/tls/sni.rs	pub fn build_sni(service_name: &str, server_type: Option<&str>) -> String {
 oracledb-protocol	crates/oracledb-protocol/src/tls/sso.rs	pub fn parse_cwallet_sso(data: &[u8]) -> Result<WalletContents, WalletError> {
 oracledb-protocol	crates/oracledb-protocol/src/tls/sso.rs	pub(super) fn decode_outer(data: &[u8]) -> Result<(Vec<u8>, usize), WalletError> {

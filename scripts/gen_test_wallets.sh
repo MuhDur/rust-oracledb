@@ -44,6 +44,16 @@ openssl pkcs12 -export -legacy \
   -out ewallet_3des_openssl.p12 -passout pass:"${PASSWORD}" \
   -name oracle-test-invalid-3des 2>/dev/null
 
+# PKCS#8 under the same legacy PBE used in older PKCS#12 wallets.
+openssl x509 -in ewallet.pem > ewallet_pkcs8_3des.pem
+openssl pkcs8 -topk8 -in ewallet.pem -v1 PBE-SHA1-3DES \
+  -passout pass:"${PASSWORD}" >> ewallet_pkcs8_3des.pem
+
+# Negative fixture: a genuine RC2-40 encrypted certificate safe.
+openssl pkcs12 -export -legacy -certpbe PBE-SHA1-RC2-40 -keypbe PBE-SHA1-3DES \
+  -inkey ewallet.pem -in ewallet.pem -certfile ca.pem \
+  -out ewallet_rc2_40.p12 -passout pass:"${PASSWORD}"
+
 # Cleanup intermediate secrets (committed fixtures retain only wallet artifacts).
 rm -f ca.key server.key server.csr server.pem server.csr ca.srl 2>/dev/null || true
 

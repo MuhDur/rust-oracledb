@@ -8,16 +8,19 @@
 //!   the format python-oracledb thin loads
 //!   (`transport.pyx::create_ssl_context`: `load_verify_locations(ewallet.pem)`
 //!   then a best-effort `load_cert_chain(ewallet.pem, password=...)`).
-//!   Encrypted `ENCRYPTED PRIVATE KEY` (PKCS#8 PBES2) blocks are decrypted
+//!   Encrypted `ENCRYPTED PRIVATE KEY` (PKCS#8 PBES2 or SHA1/3DES) blocks are decrypted
 //!   when a wallet password is supplied.
 //!
 //! * **`ewallet.p12`** — the standard PKCS#12 wallet (the file `orapki wallet
 //!   create` produces and Autonomous Database wallet zips ship). Requires the
-//!   wallet password. Modern PBES2/PBKDF2/AES-CBC wallets are supported;
-//!   legacy 3DES/RC2 wallets return a typed error.
+//!   wallet password. PBES2/PBKDF2/AES-CBC and PKCS#12 SHA1/3DES are supported.
 //!
 //! * **`cwallet.sso`** — the SSO auto-login wallet (proprietary Oracle
 //!   container wrapping a PKCS#12); see [`super::sso`].
+//!
+//! The driver tries PEM first, then password-bearing PKCS#12, then auto-login
+//! SSO. An unusable primary can fall through to a usable SSO wallet. An
+//! explicit standalone `.p12` location selects that file directly.
 //!
 //! All parsed certificates and keys are returned as DER bytes so the I/O crate
 //! can hand them to rustls without this (sans-I/O) crate depending on the async
@@ -83,11 +86,15 @@ pub enum WalletError {
     /// never paths or passwords.
     #[error("PKCS#12 wallet parse error: {0}")]
     Pkcs12(String),
-    /// An encrypted private key could not be decrypted (wrong wallet password,
-    /// or an unsupported encryption scheme — only PKCS#8 PBES2 with
-    /// PBKDF2-HMAC-SHA1/SHA256 + AES-CBC is supported).
+    /// The PEM key uses unsupported armor or contains invalid encryption metadata.
     #[error("wallet private key decryption failed: {0}")]
     KeyDecrypt(String),
+    /// Password-based decryption produced invalid padding or plaintext.
+    #[error("{form}: incorrect wallet_password or damaged encrypted wallet data")]
+    WrongPassword { form: &'static str },
+    /// The wallet names an unsupported PBE scheme, cipher, KDF or PRF.
+    #[error("{form}: unsupported wallet encryption OID {oid}; re-export with PBKDF2/AES-CBC or PKCS#12 PBE-SHA1-3DES")]
+    UnsupportedPbe { form: &'static str, oid: String },
     /// The wallet (or its private key) is encrypted and requires a wallet
     /// password, but none was supplied. Machine-classifiable remediation:
     /// supply `wallet_password`, or use an auto-login `cwallet.sso` /
@@ -129,6 +136,14 @@ impl std::fmt::Debug for WalletError {
             Self::SsoNotEnabled => f.write_str("SsoNotEnabled"),
             Self::Pkcs12(message) => f.debug_tuple("Pkcs12").field(message).finish(),
             Self::KeyDecrypt(message) => f.debug_tuple("KeyDecrypt").field(message).finish(),
+            Self::WrongPassword { form } => {
+                f.debug_struct("WrongPassword").field("form", form).finish()
+            }
+            Self::UnsupportedPbe { form, oid } => f
+                .debug_struct("UnsupportedPbe")
+                .field("form", form)
+                .field("oid", oid)
+                .finish(),
             Self::PasswordRequired { format } => f
                 .debug_struct("PasswordRequired")
                 .field("format", format)
@@ -325,11 +340,9 @@ pub fn sso_wallet_path(dir: &Path) -> PathBuf {
 ///
 /// When the private key is an `ENCRYPTED PRIVATE KEY` (PKCS#8
 /// `EncryptedPrivateKeyInfo`) block — the shape Autonomous Database wallet
-/// downloads produce — it is decrypted with `wallet_password` (PBES2 /
-/// PBKDF2-HMAC-SHA1/SHA256 / AES-CBC, the scheme `openssl pkcs8 -topk8` and
-/// Oracle wallet exports emit). A missing password yields
-/// [`WalletError::PasswordRequired`]; a wrong password or unsupported scheme
-/// yields [`WalletError::KeyDecrypt`]. Legacy OpenSSL PEM-level encryption
+/// downloads produce — it is decrypted with `wallet_password` using PBES2 /
+/// PBKDF2-HMAC-SHA1/SHA256 / AES-CBC or PKCS#12 SHA1/3DES. Password and
+/// algorithm errors name the wallet form. Legacy OpenSSL PEM-level encryption
 /// (`Proc-Type: 4,ENCRYPTED`) is rejected with a typed remediation.
 ///
 /// # Errors
@@ -422,16 +435,14 @@ pub fn parse_ewallet_pem(
 /// Parse a standalone `ewallet.p12` (PKCS#12) wallet into [`WalletContents`].
 ///
 /// This is the wallet file `orapki wallet create` produces and Autonomous
-/// Database wallet zips ship. Only the modern PBES2 / PBKDF2 / AES-CBC scheme
-/// is supported (orapki 19c+, `openssl pkcs12 -export` defaults); legacy
-/// 3DES/RC2 wallets return a typed [`WalletError::Pkcs12`] naming the
-/// unsupported OID.
+/// Database wallet zips ship. Supports PBES2 / PBKDF2 / AES-CBC and
+/// legacy PKCS#12 SHA1/3DES. Unsupported algorithms report their OID.
 ///
 /// # Errors
 /// Returns [`WalletError::PasswordRequired`] when `wallet_password` is `None`
 /// (Oracle PKCS#12 wallets are always password-protected), and
-/// [`WalletError::Pkcs12`] on parse/decrypt failure (including a wrong
-/// password).
+/// [`WalletError::WrongPassword`] on decryption failure, or
+/// [`WalletError::Pkcs12`] on malformed PKCS#12.
 pub fn parse_ewallet_p12(
     data: &[u8],
     wallet_password: Option<&str>,
@@ -442,7 +453,7 @@ pub fn parse_ewallet_p12(
             format: P12_WALLET_FILE_NAME,
         });
     };
-    super::pfx::parse_pfx(data, password.as_bytes())
+    super::pfx::parse_pfx(data, password.as_bytes(), P12_WALLET_FILE_NAME)
 }
 
 /// Extract the raw text of every `ENCRYPTED PRIVATE KEY` PEM block.
@@ -473,7 +484,7 @@ fn decrypt_encrypted_pem_key(block: &str, password: &str) -> Result<Vec<u8>, Wal
             "expected ENCRYPTED PRIVATE KEY PEM label, got {label}"
         )));
     }
-    super::pfx::decrypt_encrypted_private_key_info(doc.as_bytes(), password.as_bytes())
+    super::pfx::decrypt_pem_private_key_info(doc.as_bytes(), password.as_bytes())
 }
 
 /// Heuristic: does this PEM buffer use legacy OpenSSL PEM-level encryption?
