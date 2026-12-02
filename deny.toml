@@ -31,9 +31,12 @@ unmaintained = "workspace"
 # The pyo3 advisories RUSTSEC-2026-0176 / 0177 were resolved for real by the
 # 0.29 bump (bead rust-oracledb-aaf) and need NO entry here.
 #
-# The single documented allow-list entry below is for an *unmaintained* note
-# (not a vulnerability) on a transitively-required PEM parser:
 ignore = [
+    # asupersync -> nkeys -> ed25519-dalek pins the 4.x dalek line.
+    # .cargo/config.toml forces serial: the affected SIMD backend is not
+    # compiled. Required verifies the built library and its build-script cfg.
+    # Remove when the driver resolves curve25519-dalek >=5.1.
+    "RUSTSEC-2026-0620",
     # rustls-pemfile is unmaintained (repo archived 2025-08); upstream points
     # to rustls-pki-types' PemObject. It is pulled in directly by
     # oracledb-protocol and transitively by asupersync/rustls for TLS/TCPS PEM

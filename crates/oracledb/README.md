@@ -13,6 +13,11 @@ no Oracle Instant Client, no OCI, and no C library at runtime.
 [![Rust: nightly](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org)
 [![unsafe: forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/MuhDur/rust-oracledb)
 
+When building this driver as a dependency with `curve25519-dalek 4.1.3`,
+set `--cfg curve25519_dalek_backend="serial"` in the consuming workspace's
+Rust flags. Cargo reads this setting from the build's workspace. The driver
+workspace and oraclemcp both set it. See [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html).
+
 `Cx` means **context**: operations carry `asupersync::Cx` for structured
 cancellation, deadlines, budgets, and scoped runtime capabilities.
 

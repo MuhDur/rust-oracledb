@@ -1,0 +1,3 @@
+[build]
+# RUSTSEC-2026-0620 affects the AVX-512 backend of the locked dalek release.
+rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']

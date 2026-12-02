@@ -46,11 +46,11 @@ x509-cert = "0.2"
 # (default-feature) crates for fetch/ingest. The pyshim additionally enables
 # the "ffi" feature to export Arrow C Data Interface PyCapsules (the only place
 # unsafe FFI is permitted; see crates/oracledb-pyshim/src/arrow_capsule.rs).
-arrow-array = "59.0.0"
-arrow-buffer = "59.0.0"
-arrow-data = "59.0.0"
-arrow-ipc = "59.0.0"
-arrow-schema = "59.0.0"
+arrow-array = "59.3.3"
+arrow-buffer = "59.3.3"
+arrow-data = "59.3.3"
+arrow-ipc = "59.3.3"
+arrow-schema = "59.3.3"
 # Exact pin: asupersync is the single load-bearing async-runtime dependency and
 # its `tls` feature pins the rustls/ring graph, so a 0.3.x point release could
 # silently re-shape the runtime. Bump deliberately, not via the caret floor.

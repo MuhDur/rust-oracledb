@@ -39,7 +39,39 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-16}"
 # `-Zsanitizer=thread` instruments only the target build; with an explicit
 # `--target`, cargo builds proc-macros / build scripts for the host WITHOUT these
 # flags, so the sanitizer never leaks into a proc-macro (which cannot link it).
-export RUSTFLAGS="${RUSTFLAGS:-} -Zsanitizer=thread"
+# Setting RUSTFLAGS replaces the workspace Cargo flags. Preserve caller
+# arguments and explicitly carry both required target flags into this build.
+flags_var=RUSTFLAGS
+separator=' '
+if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
+  flags_var=CARGO_ENCODED_RUSTFLAGS
+  separator=$'\x1f'
+fi
+flags=${!flags_var-}
+backend='^[[:space:]]*(r#)?curve25519_dalek_backend([^[:alnum:]_]|$)'
+serial='^[[:space:]]*(r#)?curve25519_dalek_backend[[:space:]]*=[[:space:]]*"serial"[[:space:]]*$'
+next_is_cfg=false
+while IFS= read -r -d "$separator" flag; do
+  if [[ "$flags_var" == RUSTFLAGS ]]; then
+    [[ "$flag" =~ ^[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]] || continue
+    flag=${BASH_REMATCH[1]}
+  fi
+  if "$next_is_cfg"; then
+    cfg=$flag
+    next_is_cfg=false
+  else
+    case "$flag" in
+      --cfg) next_is_cfg=true; continue ;;
+      --cfg=*) cfg=${flag#--cfg=} ;;
+      *) continue ;;
+    esac
+  fi
+  if [[ "$cfg" =~ $backend && ! "$cfg" =~ $serial ]]; then
+    echo "tsan-campaign: $flags_var selects a conflicting curve25519-dalek backend" >&2
+    exit 1
+  fi
+done < <(printf '%s%s' "$flags" "$separator")
+export "$flags_var=${flags:+$flags$separator}--cfg=curve25519_dalek_backend=\"serial\"${separator}-Zsanitizer=thread"
 # halt_on_error=0: report every race, don't stop at the first. exitcode=66: a
 # race makes the test process exit non-zero so `cargo test` fails the gate.
 export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0 exitcode=66 history_size=4}"

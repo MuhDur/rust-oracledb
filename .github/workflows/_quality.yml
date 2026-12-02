@@ -783,7 +783,12 @@ jobs:
       - name: Supply-chain checks
         id: supply_chain
         continue-on-error: ${{ inputs.mode == 'prep' }}
-        run: cargo deny check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p oraclemcp-driver-cx --message-format json-render-diagnostics |
+            python3 scripts/check_dalek_backend.py
+          cargo deny check
 
       - name: Package crates
         id: package_crates

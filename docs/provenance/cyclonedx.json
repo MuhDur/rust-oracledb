@@ -127,9 +127,9 @@
         }
       ],
       "name": "arrow-array",
-      "purl": "pkg:cargo/arrow-array@59.0.0",
+      "purl": "pkg:cargo/arrow-array@59.3.3",
       "type": "library",
-      "version": "59.0.0"
+      "version": "59.3.3"
     },
     {
       "licenses": [
@@ -140,9 +140,9 @@
         }
       ],
       "name": "arrow-buffer",
-      "purl": "pkg:cargo/arrow-buffer@59.0.0",
+      "purl": "pkg:cargo/arrow-buffer@59.3.3",
       "type": "library",
-      "version": "59.0.0"
+      "version": "59.3.3"
     },
     {
       "licenses": [
@@ -153,9 +153,9 @@
         }
       ],
       "name": "arrow-data",
-      "purl": "pkg:cargo/arrow-data@59.0.0",
+      "purl": "pkg:cargo/arrow-data@59.3.3",
       "type": "library",
-      "version": "59.0.0"
+      "version": "59.3.3"
     },
     {
       "licenses": [
@@ -166,9 +166,9 @@
         }
       ],
       "name": "arrow-ipc",
-      "purl": "pkg:cargo/arrow-ipc@59.0.0",
+      "purl": "pkg:cargo/arrow-ipc@59.3.3",
       "type": "library",
-      "version": "59.0.0"
+      "version": "59.3.3"
     },
     {
       "licenses": [
@@ -179,9 +179,9 @@
         }
       ],
       "name": "arrow-schema",
-      "purl": "pkg:cargo/arrow-schema@59.0.0",
+      "purl": "pkg:cargo/arrow-schema@59.3.3",
       "type": "library",
-      "version": "59.0.0"
+      "version": "59.3.3"
     },
     {
       "licenses": [
@@ -192,9 +192,9 @@
         }
       ],
       "name": "arrow-select",
-      "purl": "pkg:cargo/arrow-select@59.0.0",
+      "purl": "pkg:cargo/arrow-select@59.3.3",
       "type": "library",
-      "version": "59.0.0"
+      "version": "59.3.3"
     },
     {
       "licenses": [
@@ -1803,6 +1803,19 @@
           }
         }
       ],
+      "name": "num-bigint",
+      "purl": "pkg:cargo/num-bigint@0.5.1",
+      "type": "library",
+      "version": "0.5.1"
+    },
+    {
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT OR Apache-2.0"
+          }
+        }
+      ],
       "name": "num-complex",
       "purl": "pkg:cargo/num-complex@0.4.6",
       "type": "library",
@@ -2116,9 +2129,9 @@
         }
       ],
       "name": "pin-project-lite",
-      "purl": "pkg:cargo/pin-project-lite@0.2.17",
+      "purl": "pkg:cargo/pin-project-lite@0.2.19",
       "type": "library",
-      "version": "0.2.17"
+      "version": "0.2.19"
     },
     {
       "licenses": [
