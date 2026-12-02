@@ -18,7 +18,7 @@ crates/oracledb-protocol/src/thin/connect.rs	4
 crates/oracledb-protocol/src/thin/dbobject.rs	11
 crates/oracledb-protocol/src/thin/errors.rs	2
 crates/oracledb-protocol/src/thin/execute.rs	4
-crates/oracledb-protocol/src/thin/fetch.rs	40
+crates/oracledb-protocol/src/thin/fetch.rs	41
 crates/oracledb-protocol/src/thin/mod.rs	32
 crates/oracledb-protocol/src/thin/number.rs	7
 crates/oracledb-protocol/src/thin/proptests.rs	24

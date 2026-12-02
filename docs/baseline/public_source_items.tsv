@@ -1570,7 +1570,7 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/fetch.rs	pub(crate) fn is_du
 oracledb-protocol	crates/oracledb-protocol/src/thin/fetch.rs	pub(crate) fn parse_bit_vector(reader: &mut TtcReader<'_>, num_columns: usize) -> Result<Vec<u8>> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/fetch.rs	pub(crate) fn parse_column_metadata(
 oracledb-protocol	crates/oracledb-protocol/src/thin/fetch.rs	pub(crate) fn parse_column_value(
-oracledb-protocol	crates/oracledb-protocol/src/thin/fetch.rs	pub(crate) fn parse_cursor_value(reader: &mut TtcReader<'_>) -> Result<QueryValue> {
+oracledb-protocol	crates/oracledb-protocol/src/thin/fetch.rs	pub(crate) fn parse_cursor_value(
 oracledb-protocol	crates/oracledb-protocol/src/thin/fetch.rs	pub(crate) fn parse_describe_info(
 oracledb-protocol	crates/oracledb-protocol/src/thin/fetch.rs	pub(crate) fn parse_io_vector(reader: &mut TtcReader<'_>, bind_count: usize) -> Result<Vec<usize>> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/fetch.rs	pub(crate) fn parse_json_value(reader: &mut TtcReader<'_>) -> Result<Option<QueryValue>> {
