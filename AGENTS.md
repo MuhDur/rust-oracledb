@@ -114,7 +114,7 @@ refusal and each acceptance; CI can run it with your required local proofs.
 
 ## Rust toolchain & gates
 
-- Cargo workspace, `resolver = "2"`, workspace version **0.9.2**,
+- Cargo workspace, `resolver = "2"`, workspace version **0.10.0**,
   `edition = "2021"`.
 - The default and release toolchain remains **`nightly-2026-05-11`** in
   `rust-toolchain.toml` (components `rustfmt`, `clippy`). Linux and macOS also

@@ -29,7 +29,11 @@ artifacts, and the checked-in API/provenance ledgers.
 - [0.8.2 runtime timer correction](https://github.com/MuhDur/rust-oracledb/commit/9059165a34b43921f44d56c6a2c12009f2fb23db)
 - [0.8.2 K10 owning row stream](https://github.com/MuhDur/rust-oracledb/commit/06244bfa4c8aab2efb62bfdbd8793dc1e089bd02)
 
-## [Unreleased] (0.10.0)
+## [0.10.0]
+
+Status: unreleased.
+
+- The driver, protocol and derive crates share version `0.10.0`.
 
 ### Added
 

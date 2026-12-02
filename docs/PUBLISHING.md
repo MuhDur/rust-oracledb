@@ -12,16 +12,16 @@ Publishing remains operator-gated; this runbook is not authorization to upload.
 | Original legacy public release | **0.1.0** |
 | Latest legacy `oracledb` release | **0.9.1** |
 | First `oraclemcp-driver-cx` release | **0.9.2** (published 2026-07-30) |
-| Workspace release version | **0.9.2** |
-| Release source | tag `v0.9.2` at `2d8d3257cfca13b47c72a4ca9e21f8d684e9eadc` |
+| Workspace release version | **0.10.0** |
+| First renamed release source | tag `v0.9.2` at `2d8d3257cfca13b47c72a4ca9e21f8d684e9eadc` |
 
 `0.9.2` deliberately preserves the version lineage of the independently
 developed `oracledb` codebase at the rename point instead of restarting at
-`0.1.0`. The legacy `oracledb` crate family is being handed to Oracle; this
+`0.1.0`. The legacy `oracledb` crate family has been handed to Oracle; this
 codebase continues under the `oraclemcp-driver-cx` family. The `0.x` major
 continues to signal that the public API may evolve before `1.0`.
 
-All workspace crates share the workspace release version via `version.workspace = true`.
+All three published crates use the workspace release version.
 
 ## Mandatory pre-tag live-matrix check
 
@@ -91,8 +91,8 @@ matching the workspace release. The dependency keys remain short internal
 aliases; `package` carries the public crates.io identity:
 
 ```toml
-oracledb-protocol = { package = "oraclemcp-driver-cx-protocol", path = "../oracledb-protocol", version = "0.9.2" }
-oracledb-derive = { package = "oraclemcp-driver-cx-derive", path = "../oracledb-derive", version = "0.9.2", optional = true }
+oracledb-protocol = { package = "oraclemcp-driver-cx-protocol", path = "../oracledb-protocol", version = "0.10.0" }
+oracledb-derive = { package = "oraclemcp-driver-cx-derive", path = "../oracledb-derive", version = "0.10.0", optional = true }
 ```
 
 `asupersync = "=0.3.9"` is the only non-trivial external runtime dependency and
@@ -160,11 +160,8 @@ must record them again from the committed release candidate.
 
 ## README and license
 
-- `oraclemcp-driver-cx` ships `crates/oracledb/README.md` (cargo cannot package
-  a README outside the crate dir, so the rich repo-root `README.md` cannot be
-  referenced directly; the crate README links to the repo for the full docs).
-- `oraclemcp-driver-cx-protocol` and `oraclemcp-driver-cx-derive` set
-  `readme = false`; user-facing docs live on `oraclemcp-driver-cx`.
+- All three published crates use `crates/oracledb/README.md`. The protocol
+  and derive manifests point to that same file via `../oracledb/README.md`.
 - Licensing is declared via the SPDX `license = "MIT OR Apache-2.0"` field
   (inherited from `[workspace.package]`). crates.io accepts the SPDX expression;
   no per-crate `LICENSE-*` file copy is required. The canonical `LICENSE-MIT`,
@@ -172,16 +169,15 @@ must record them again from the committed release candidate.
 
 ## Metadata completeness (per published crate)
 
-All three inherit `version`, `edition`, `license`, `repository`,
-and `homepage` from `[workspace.package]`, plus a `documentation = https://docs.rs/<crate>`
-default. Per-crate specifics:
+All three share the workspace version, edition, license, repository and homepage.
+Each links to its own docs.rs documentation.
 
 | field | oraclemcp-driver-cx | oraclemcp-driver-cx-protocol | oraclemcp-driver-cx-derive |
 |---|---|---|---|
 | `description` | workspace default (driver) | "Sans-I/O Oracle TNS/TTC protocol core…" | "Procedural macros for oraclemcp-driver-cx…" |
 | `keywords` | oracle, database, driver, async, tns | oracle, database, protocol, tns, ttc | oracle, database, derive, proc-macro, fromrow |
 | `categories` | database, asynchronous | database, network-programming | database |
-| `readme` | `README.md` | `false` | `false` |
+| `readme` | `README.md` | `../oracledb/README.md` | `../oracledb/README.md` |
 
 ## Renamed-family pre-publish qualification
 
@@ -208,7 +204,7 @@ then publishes `oraclemcp-driver-cx`. The tag workflow enforces this order in
 ## Pre-transition dry-run results (historical only)
 
 The results below qualify the old package names, not the renamed family. They
-must not be used as 0.9.2 release evidence:
+must not be used as 0.10.0 release evidence:
 
 Run with `CARGO_TARGET_DIR` / `TMPDIR` pointed at a scratch cache:
 
@@ -232,9 +228,9 @@ After each `cargo publish`, and once all three are live:
       `.../oraclemcp-driver-cx-protocol`, `.../oraclemcp-driver-cx-derive`.
 - [ ] docs.rs build succeeds: `https://docs.rs/oraclemcp-driver-cx` (check the build log;
       enable any required features there if the default docs are thin).
-- [ ] `cargo add oraclemcp-driver-cx@0.9.2` in a fresh project resolves `0.9.2`
+- [ ] `cargo add oraclemcp-driver-cx@0.10.0` in a fresh project resolves `0.10.0`
       and compiles `use oraclemcp_driver_cx::ConnectOptions;`.
-- [ ] Tag the release in git: `git tag v0.9.2 "$candidate_sha" && git push origin v0.9.2`.
+- [ ] Tag the release in git: `git tag v0.10.0 "$candidate_sha" && git push origin v0.10.0`.
 - [ ] Verify the published `oraclemcp-driver-cx` README renders correctly on crates.io
       (links point at the GitHub repo, not broken relative `docs/` paths).
 - [ ] Confirm `oracledb-pyshim` and `oracledb-protocol-fuzz` did NOT get

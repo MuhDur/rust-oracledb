@@ -9,8 +9,7 @@ documentation = "https://docs.rs/oraclemcp-driver-cx-protocol"
 description = "Sans-I/O Oracle TNS/TTC protocol core for oraclemcp-driver-cx."
 keywords = ["oracle", "database", "protocol", "tns", "ttc"]
 categories = ["database", "network-programming"]
-# Internal protocol crate; user-facing docs live on `oraclemcp-driver-cx`.
-readme = false
+readme = "../oracledb/README.md"
 # Keep the published tarball lean. The golden/ wire-trace corpus and the fuzz
 # sub-crate are sizable dev-time assets not needed to build or use the crate.
 exclude = [

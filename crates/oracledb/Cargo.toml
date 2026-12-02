@@ -1,9 +1,6 @@
 [package]
 name = "oraclemcp-driver-cx"
-# Docs-only republish: bump just this crate to surface the discontinued
-# README/disclaimer on the crates.io page Oracle's official driver links to.
-# The -protocol/-derive components are unchanged and stay at the workspace 0.9.2.
-version = "0.9.3"
+version = "0.10.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -12,8 +9,7 @@ documentation.workspace = true
 description.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# Crate front page on crates.io / docs.rs. A crate-local README is required
-# because cargo will not package a readme that lives outside the crate dir.
+# Shared crates.io front page for the three published driver crates.
 readme = "README.md"
 # Keep the published tarball lean: ship src/ + README + LICENSE files only.
 # Integration tests and golden/cassette fixtures are dev-time assets not needed
@@ -97,8 +93,8 @@ futures-core = { version = "0.3", default-features = false }
 # The dependency keys intentionally preserve short internal identifiers. The
 # published packages and their direct-consumer crate paths use the driver-cx
 # names; these aliases are private implementation details of this crate.
-oracledb-derive = { package = "oraclemcp-driver-cx-derive", path = "../oracledb-derive", version = "0.9.2", optional = true }
-oracledb-protocol = { package = "oraclemcp-driver-cx-protocol", path = "../oracledb-protocol", version = "0.9.2" }
+oracledb-derive = { package = "oraclemcp-driver-cx-derive", path = "../oracledb-derive", version = "0.10.0", optional = true }
+oracledb-protocol = { package = "oraclemcp-driver-cx-protocol", path = "../oracledb-protocol", version = "0.10.0" }
 rust_decimal = { version = "1", optional = true, default-features = false, features = ["std"] }
 rustls.workspace = true
 rustls-native-certs.workspace = true

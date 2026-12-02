@@ -8,7 +8,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.9.2"
+version = "0.10.0"
 edition = "2021"
 # Release builds retain the pinned nightly; Linux/macOS also build on current
 # stable. Keep asupersync defaults off so nightly-outcome-try stays absent.

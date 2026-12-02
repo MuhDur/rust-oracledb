@@ -1,10 +1,9 @@
 # oraclemcp-driver-cx
 
-> **Project history:** `oraclemcp-driver-cx` preserves and continues the
-> independently developed `oracledb` codebase through its rename at version
-> `0.9.2`. The original `oracledb`, `oracledb-protocol`, and `oracledb-derive`
-> crates.io names are being handed to Oracle; this codebase continues under the
-> `oraclemcp-driver-cx` crate family.
+`oraclemcp-driver-cx` is the maintained primary driver for
+[oraclemcp](https://github.com/MuhDur/oraclemcp). The independently developed
+driver continues under this crate name. Oracle maintains the official
+[`oracledb` crate](https://crates.io/crates/oracledb).
 
 **A pure-Rust, async, thin-mode Oracle Database driver.** A clean-room port of
 python-oracledb v4.0.1 thin mode that passes the reference's own test suite, with
