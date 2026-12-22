@@ -1,6 +1,6 @@
 path	test_markers
 crates/oracledb-protocol/src/capabilities.rs	2
-crates/oracledb-protocol/src/crypto.rs	8
+crates/oracledb-protocol/src/crypto.rs	13
 crates/oracledb-protocol/src/dpl.rs	22
 crates/oracledb-protocol/src/lib.rs	3
 crates/oracledb-protocol/src/net/cassette.rs	9

@@ -11,6 +11,7 @@ oraclemcp-driver-cx	soda	dep:serde_json
 oraclemcp-driver-cx	tracing	-
 oraclemcp-driver-cx	uuid	dep:uuid
 oraclemcp-driver-cx-protocol	cassette	-
-oraclemcp-driver-cx-protocol	default	-
+oraclemcp-driver-cx-protocol	default	rustcrypto
 oraclemcp-driver-cx-protocol	experimental	-
+oraclemcp-driver-cx-protocol	rustcrypto	dep:aes,dep:cbc,dep:des,dep:hmac,dep:md-5,dep:pbkdf2,dep:rand,dep:sha1,dep:sha2
 oraclemcp-driver-cx-protocol	simd-decode	dep:simdutf8

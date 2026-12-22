@@ -1,4 +1,5 @@
 // Assertion-heavy test code intentionally panics on invariant violations.
+#![cfg(feature = "rustcrypto")]
 #![allow(clippy::unwrap_used)]
 
 //! Integration tests for the sans-I/O TLS wallet readers, SNI builder and DN
