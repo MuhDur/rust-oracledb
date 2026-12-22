@@ -2789,6 +2789,8 @@ impl ConnectOptions {
         self.ssl_server_cert_dn.as_deref()
     }
 
+    /// Whether [`Self::with_use_sni`] asked for SNI. A descriptor's own `USE_SNI`
+    /// is not reflected here.
     pub fn use_sni(&self) -> bool {
         self.use_sni.unwrap_or(false)
     }
