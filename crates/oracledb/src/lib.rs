@@ -2256,7 +2256,8 @@ pub struct ConnectOptions {
     ssl_server_cert_dn: Option<String>,
     /// Send the Oracle TCPS SNI string (`use_sni`, reference default `false`).
     /// See [`tls::TlsParams::use_sni`] for the rustls-name-validity caveat.
-    use_sni: bool,
+    /// `None` inherits the descriptor's `USE_SNI`.
+    use_sni: Option<bool>,
     /// Authenticate with a database access token (OCI IAM / OAuth2) instead of
     /// `password`. When set, the token is sent as `AUTH_TOKEN` and no password
     /// verifier is exchanged. Token auth requires a TLS/TCPS transport; see
@@ -2387,7 +2388,7 @@ impl ConnectOptions {
             wallet_password: None,
             ssl_server_dn_match: true,
             ssl_server_cert_dn: None,
-            use_sni: false,
+            use_sni: None,
             edition: None,
             access_token: None,
             access_token_private_key: None,
@@ -2638,10 +2639,11 @@ impl ConnectOptions {
         self
     }
 
-    /// Enable sending the Oracle TCPS SNI string (`use_sni`, default off).
+    /// Turn sending the Oracle TCPS SNI string on or off (`use_sni`, default
+    /// off). An explicit value overrides the descriptor's `USE_SNI`.
     #[must_use]
     pub fn with_use_sni(mut self, use_sni: bool) -> Self {
-        self.use_sni = use_sni;
+        self.use_sni = Some(use_sni);
         self
     }
 
@@ -2788,7 +2790,7 @@ impl ConnectOptions {
     }
 
     pub fn use_sni(&self) -> bool {
-        self.use_sni
+        self.use_sni.unwrap_or(false)
     }
 
     pub fn access_token(&self) -> Option<&AccessToken> {
@@ -11203,7 +11205,7 @@ fn prepare_description_connect_plan(
                 options.wallet_password.as_deref(),
                 ssl_server_dn_match,
                 ssl_server_cert_dn.as_deref(),
-                options.use_sni || description.use_sni,
+                options.use_sni.unwrap_or(description.use_sni),
             )?;
             Some(tls::prepare_tls_handshake(
                 &endpoint,

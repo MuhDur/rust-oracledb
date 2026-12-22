@@ -2091,6 +2091,16 @@ fn closed_port() -> u16 {
 /// connect error with what the selected listener saw. The listener closes
 /// after CONNECT, so the connect itself always fails before authentication.
 fn connect_through_failover(first: &str, second: &str) -> (Error, SelectedListener) {
+    connect_through_failover_with(first, second, |options| options)
+}
+
+/// [`connect_through_failover`] with explicit [`ConnectOptions`] on top of the
+/// descriptor.
+fn connect_through_failover_with(
+    first: &str,
+    second: &str,
+    configure: impl FnOnce(ConnectOptions) -> ConnectOptions,
+) -> (Error, SelectedListener) {
     let first_port = closed_port();
     let (second_port, listener) = spawn_selected_tcps_listener();
     let dsn = format!(
@@ -2103,7 +2113,9 @@ fn connect_through_failover(first: &str, second: &str) -> (Error, SelectedListen
     let identity = ClientIdentity::new("vs8lq", "host", "user", "term", "rust")
         .expect("test identity should be valid");
     let error = connect_must_fail(
-        BlockingConnection::connect(ConnectOptions::new(dsn, "user", "password", identity)),
+        BlockingConnection::connect(configure(ConnectOptions::new(
+            dsn, "user", "password", identity,
+        ))),
         "the listener closes after CONNECT",
     );
     let error = match error {
@@ -2246,4 +2258,32 @@ fn failover_tcps_derives_sni_from_the_selected_description() {
         "the selected DESCRIPTION sends no SNI"
     );
     assert!(seen.connect.is_some());
+}
+
+#[test]
+fn explicit_use_sni_overrides_the_descriptor_in_both_directions() {
+    let description = |use_sni: &str| {
+        format!(
+            "{use_sni}(CONNECT_DATA=(SERVICE_NAME=svc))\
+             (SECURITY=(SSL_SERVER_CERT_DN={SERVER_CRT_DN})(MY_WALLET_DIRECTORY={TRUSTING_WALLET_DIR}))"
+        )
+    };
+
+    // USE_SNI=ON alone is refused (see the test above). An explicit `false`
+    // must win: the ClientHello carries no SNI and CONNECT arrives.
+    let (error, seen) =
+        connect_through_failover_with(&description(""), &description("(USE_SNI=ON)"), |options| {
+            options.with_use_sni(false)
+        });
+    assert_eq!(seen.sni, Some(None), "{error:?}");
+    assert!(seen.connect.is_some(), "{error:?}");
+
+    // An explicit `true` wins over USE_SNI=OFF, so the unencodable service-form
+    // SNI is refused before any dial.
+    let (error, seen) =
+        connect_through_failover_with(&description(""), &description("(USE_SNI=OFF)"), |options| {
+            options.with_use_sni(true)
+        });
+    assert!(matches!(&error, Error::UnsupportedSni(_)), "{error:?}");
+    assert!(seen.sni.is_none(), "refused before any dial");
 }

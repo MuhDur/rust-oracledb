@@ -95,6 +95,9 @@ Status: unreleased.
 - A server cursor allocated by a failed parse is retired instead of leaked;
   `ServerErrorDetails::cursor_id` carries it.
 - BC `DATE` years (-4712 to -1) decode and bind. Year zero is rejected.
+- `ConnectOptions::with_use_sni` overrides the descriptor's `USE_SNI` in both
+  directions. An explicit `false` used to be ignored when the descriptor said
+  `USE_SNI=ON`.
 - Operation tracing spans are entered only while their future is being
   polled.
 - Wallet reads now refuse symlinks and non-regular files before reading, and
