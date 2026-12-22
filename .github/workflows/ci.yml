@@ -119,6 +119,10 @@ jobs:
             /usr/local/lib/node_modules 2>/dev/null || true
           sudo $docker_cmd $docker_image_cmd 2>/dev/null || true
           df -h /
+      # trybuild builds its fixtures with --offline and its own rustflags, so it
+      # needs dependencies the serial-dalek build above never downloads.
+      - name: Fetch locked dependencies for offline trybuild tests
+        run: cargo fetch --locked
       - run: cargo test --workspace --exclude oracledb-pyshim
       - run: cargo test -p oraclemcp-driver-cx --features cassette
       - run: cargo test --workspace --exclude oracledb-pyshim --doc

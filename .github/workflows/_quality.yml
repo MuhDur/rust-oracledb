@@ -247,6 +247,11 @@ jobs:
           sudo $docker_cmd $docker_image_cmd 2>/dev/null || true
           df -h /
 
+      # trybuild builds its fixtures with --offline and its own rustflags, so it
+      # needs dependencies the serial-dalek build above never downloads.
+      - name: Fetch locked dependencies for offline trybuild tests
+        run: cargo fetch --locked
+
       - name: Test workspace
         id: test_workspace
         continue-on-error: ${{ inputs.mode == 'prep' }}
@@ -317,6 +322,11 @@ jobs:
             /usr/local/lib/node_modules 2>/dev/null || true
           sudo $docker_cmd $docker_image_cmd 2>/dev/null || true
           df -h /
+
+      # trybuild builds its fixtures with --offline and its own rustflags, so it
+      # needs dependencies the serial-dalek build above never downloads.
+      - name: Fetch locked dependencies for offline trybuild tests
+        run: cargo fetch --locked
 
       - name: Test cassette replay
         id: test_cassette

@@ -104,6 +104,10 @@ jobs:
       # workspace enables clippy::unwrap_used, which legitimately fires on tests.
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude oracledb-pyshim --no-deps -- -D warnings
+      # trybuild builds its fixtures with --offline and its own rustflags, so it
+      # needs dependencies the serial-dalek build above never downloads.
+      - name: Fetch locked dependencies for offline trybuild tests
+        run: cargo fetch --locked
       - run: cargo test --workspace --exclude oracledb-pyshim
       - run: cargo test --workspace --exclude oracledb-pyshim --doc
       - run: cargo doc --workspace --exclude oracledb-pyshim --no-deps
