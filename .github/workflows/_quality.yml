@@ -247,15 +247,15 @@ jobs:
           sudo $docker_cmd $docker_image_cmd 2>/dev/null || true
           df -h /
 
-      # trybuild builds its fixtures with --offline and its own rustflags, so it
-      # needs dependencies the serial-dalek build above never downloads.
-      - name: Fetch locked dependencies for offline trybuild tests
-        run: cargo fetch --locked
-
+      # The fetch covers trybuild: it builds its fixtures with --offline and its
+      # own rustflags, so it needs dependencies the serial-dalek build skips.
       - name: Test workspace
         id: test_workspace
         continue-on-error: ${{ inputs.mode == 'prep' }}
-        run: cargo test --workspace --exclude oracledb-pyshim
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo test --workspace --exclude oracledb-pyshim
 
       - name: Record prep outcomes
         if: ${{ always() && inputs.mode == 'prep' }}
@@ -323,15 +323,15 @@ jobs:
           sudo $docker_cmd $docker_image_cmd 2>/dev/null || true
           df -h /
 
-      # trybuild builds its fixtures with --offline and its own rustflags, so it
-      # needs dependencies the serial-dalek build above never downloads.
-      - name: Fetch locked dependencies for offline trybuild tests
-        run: cargo fetch --locked
-
+      # The fetch covers trybuild: it builds its fixtures with --offline and its
+      # own rustflags, so it needs dependencies the serial-dalek build skips.
       - name: Test cassette replay
         id: test_cassette
         continue-on-error: ${{ inputs.mode == 'prep' }}
-        run: cargo test -p oraclemcp-driver-cx --features cassette
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo test -p oraclemcp-driver-cx --features cassette
 
       - name: Record prep outcomes
         if: ${{ always() && inputs.mode == 'prep' }}

@@ -2753,9 +2753,9 @@
         }
       ],
       "name": "serde_json",
-      "purl": "pkg:cargo/serde_json@1.0.150",
+      "purl": "pkg:cargo/serde_json@1.0.157",
       "type": "library",
-      "version": "1.0.150"
+      "version": "1.0.157"
     },
     {
       "licenses": [
