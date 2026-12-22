@@ -84,6 +84,13 @@ jobs:
       - name: Fetch locked dependencies for offline trybuild tests
         run: cargo fetch --locked
 
+      # live_statement_cache.rs compares NUMBER binds with python-oracledb.
+      - name: Install the python-oracledb reference
+        run: |
+          python3 -m venv "$RUNNER_TEMP/reference"
+          "$RUNNER_TEMP/reference/bin/pip" install 'oracledb==4.0.1'
+          echo "$RUNNER_TEMP/reference/bin" >> "$GITHUB_PATH"
+
       - name: Driver live tests (serial, ignored)
         run: |
           set -uo pipefail

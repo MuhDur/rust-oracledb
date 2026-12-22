@@ -68,11 +68,17 @@ grant
     create table,
     create procedure,
     create type,
+    create trigger,
     create view,
     select any dictionary,
     change notification,
     unlimited tablespace
 to ${MAIN_USER}
+/
+-- live_statement_cache.rs creates and drops a user that may only connect.
+grant create user, drop user to ${MAIN_USER}
+/
+grant create session to ${MAIN_USER} with admin option
 /
 grant aq_administrator_role to ${MAIN_USER}
 /
