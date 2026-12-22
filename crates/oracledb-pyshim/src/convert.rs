@@ -1448,6 +1448,7 @@ pub(crate) fn query_value_to_py(
                 schema,
                 type_name,
                 packed_data,
+                ..
             } = object.as_ref();
             if type_name
                 .as_deref()

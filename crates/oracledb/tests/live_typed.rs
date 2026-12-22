@@ -1917,8 +1917,8 @@ fn exercise_datetime_interval_matrix(conn: &mut Connection) {
         "select cast(:1 as timestamp(9) with local time zone) as v from dual",
         vec![timestamp_ltz_bind],
     );
-    // With the session time zone fixed at +00:00, TIMESTAMP WITH LOCAL TIME ZONE
-    // comes back in that session-local wall clock.
+    // TIMESTAMP WITH LOCAL TIME ZONE goes in and comes back as UTC fields.
+    // live_timestamp_ltz.rs checks that this is also the stored instant.
     assert_datetime(
         &row,
         "TIMESTAMP WITH LOCAL TIME ZONE",

@@ -24,8 +24,8 @@ use oracledb_protocol::dpl::{
     TNS_FUNC_DIRECT_PATH_PREPARE,
 };
 use oracledb_protocol::thin::{
-    ClientCapabilities, ORA_TYPE_NUM_BINARY_DOUBLE, ORA_TYPE_NUM_DATE, ORA_TYPE_NUM_NUMBER,
-    ORA_TYPE_NUM_RAW, ORA_TYPE_NUM_TIMESTAMP, ORA_TYPE_NUM_VARCHAR,
+    ClientCapabilities, DbTimeZone, ORA_TYPE_NUM_BINARY_DOUBLE, ORA_TYPE_NUM_DATE,
+    ORA_TYPE_NUM_NUMBER, ORA_TYPE_NUM_RAW, ORA_TYPE_NUM_TIMESTAMP, ORA_TYPE_NUM_VARCHAR,
 };
 
 const TNS_PACKET_TYPE_DATA: u8 = 6;
@@ -279,8 +279,13 @@ fn load_stream_payload_byte_matches_reference_client() {
     let stream_index = find_function(&packets, TNS_FUNC_DIRECT_PATH_LOAD_STREAM, 0);
     let captured = &packets[stream_index];
 
-    let stream = encode_direct_path_rows(&prepare.column_metadata, &capture_one_rows(), 1)
-        .expect("rows should encode");
+    let stream = encode_direct_path_rows(
+        &prepare.column_metadata,
+        &capture_one_rows(),
+        1,
+        DbTimeZone::UTC,
+    )
+    .expect("rows should encode");
     let built =
         build_direct_path_load_stream_payload(prepare.cursor_id, &stream, captured.seq_num())
             .expect("load stream payload should build");
@@ -366,8 +371,9 @@ fn batched_load_stream_payloads_byte_match_reference_client() {
         assert!(!state.is_done(), "manager must still have rows");
         let start = state.offset() as usize;
         let batch = &rows[start..start + state.num_rows() as usize];
-        let stream = encode_direct_path_rows(&prepare.column_metadata, batch, row_num)
-            .expect("rows should encode");
+        let stream =
+            encode_direct_path_rows(&prepare.column_metadata, batch, row_num, DbTimeZone::UTC)
+                .expect("rows should encode");
         row_num += batch.len() as u64;
 
         let stream_index = find_function(&packets, TNS_FUNC_DIRECT_PATH_LOAD_STREAM, nth);
@@ -413,8 +419,8 @@ fn long_segment_load_stream_byte_matches_reference_client() {
         DirectPathColumnValue::Number("100".into()),
         DirectPathColumnValue::Bytes(wide_value.into_bytes()),
     ]];
-    let stream =
-        encode_direct_path_rows(&prepare.column_metadata, &rows, 1).expect("rows should encode");
+    let stream = encode_direct_path_rows(&prepare.column_metadata, &rows, 1, DbTimeZone::UTC)
+        .expect("rows should encode");
 
     let stream_index = find_function(&packets, TNS_FUNC_DIRECT_PATH_LOAD_STREAM, 3);
     let captured = &packets[stream_index];

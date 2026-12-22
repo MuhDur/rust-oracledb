@@ -114,7 +114,13 @@ pub fn build_fast_auth_phase_one_payload(
 //   [23..29)  envelope glue: unused server charset/ncharset placeholders +
 //             the pinned ttc field version byte
 //   [29..)    embedded data-types message (msg type 2, UTF8 charsets,
-//             encoding flags, compile/runtime caps, static type table)
+//             encoding flags, compile/runtime caps, client time zone as an
+//             INTERVAL DAY TO SECOND of zero, static type table)
+//
+// Runtime capability byte 1 is 0x01, which python-oracledb leaves at 0. It adds
+// the client time zone to this request and the database time zone to its
+// response (Oracle's rust-oracledb commit 8657a2c). Without it a client cannot
+// know which instant a TIMESTAMP WITH LOCAL TIME ZONE value means.
 // The classic (non-fast-auth) handshake sends the same two embedded messages
 // as standalone round trips, so pre-23ai servers negotiate byte-identically
 // to the reference implementation.
@@ -147,11 +153,25 @@ pub fn build_protocol_negotiation_payload() -> Result<Vec<u8>> {
 }
 
 /// Standalone TTC data-types message (msg type 2) for the classic pre-23ai
-/// handshake. Byte-identical to the copy embedded in the fast-auth bundle
-/// (reference messages/data_types.pyx `DataTypesMessage._write_message`).
-pub fn build_data_types_payload() -> Result<Vec<u8>> {
-    let payload = fast_auth_prefix_slice(FAST_AUTH_DATA_TYPES_MSG_START, None)?;
+/// handshake (reference messages/data_types.pyx
+/// `DataTypesMessage._write_message`).
+///
+/// With `ask_db_time_zone` it is byte-identical to the copy embedded in the
+/// fast-auth bundle. Without, it is the message python-oracledb sends, for a
+/// server that does not announce the time zone capability
+/// ([`AuthResponse::announces_db_time_zone`]).
+pub fn build_data_types_payload(ask_db_time_zone: bool) -> Result<Vec<u8>> {
+    let mut payload = fast_auth_prefix_slice(FAST_AUTH_DATA_TYPES_MSG_START, None)?;
     debug_assert_eq!(payload.first(), Some(&TNS_MSG_TYPE_DATA_TYPES));
+    if !ask_db_time_zone {
+        // Message type, two charsets and the encoding flags precede the two
+        // length-prefixed capability arrays; the time zone follows them.
+        const COMPILE_CAPS_LEN: usize = 6;
+        let runtime_caps_len = COMPILE_CAPS_LEN + 1 + usize::from(payload[COMPILE_CAPS_LEN]);
+        let time_zone = runtime_caps_len + 1 + usize::from(payload[runtime_caps_len]);
+        payload[runtime_caps_len + 1 + TNS_RCAP_TIME_ZONE] &= !TNS_RCAP_TIME_ZONE_SENT;
+        payload.drain(time_zone..time_zone + ORA_TYPE_SIZE_INTERVAL_DS as usize);
+    }
     Ok(payload)
 }
 
@@ -362,9 +382,11 @@ pub fn build_function_payload_with_seq_and_token(
     writer.into_bytes()
 }
 
+/// Reads the protocol message: the negotiated capabilities and whether the
+/// server can send its time zone in the data-types response.
 pub(crate) fn skip_protocol_message(
     reader: &mut TtcReader<'_>,
-) -> Result<Option<ClientCapabilities>> {
+) -> Result<Option<(ClientCapabilities, bool)>> {
     let _server_version = reader.read_u8()?;
     reader.skip(1)?;
     loop {
@@ -403,14 +425,31 @@ pub(crate) fn skip_protocol_message(
     } else {
         4_000
     };
-    Ok(Some(ClientCapabilities {
+    let announces_db_time_zone = runtime_caps
+        .as_deref()
+        .and_then(|caps| caps.get(TNS_RCAP_TIME_ZONE))
+        .is_some_and(|flags| flags & TNS_RCAP_TIME_ZONE_SENT != 0);
+    let capabilities = ClientCapabilities {
         ttc_field_version,
         max_string_size,
         charset_id,
-    }))
+        // Sent later, at the start of the data-types response.
+        db_time_zone: DbTimeZone::NotReported,
+    };
+    Ok(Some((capabilities, announces_db_time_zone)))
 }
 
-pub(crate) fn skip_data_types_response(reader: &mut TtcReader<'_>) -> Result<()> {
+/// Reads the data-types response and returns the database time zone interval it
+/// starts with if the request asked for one, undecoded. Decoding it here would
+/// make a malformed interval look like a truncated response to the completion
+/// check, which then waits for more bytes instead of failing.
+pub(crate) fn read_data_types_response<'a>(
+    reader: &mut TtcReader<'a>,
+    asked_db_time_zone: bool,
+) -> Result<Option<&'a [u8]>> {
+    let db_time_zone = asked_db_time_zone
+        .then(|| reader.read_raw(ORA_TYPE_SIZE_INTERVAL_DS as usize))
+        .transpose()?;
     loop {
         let data_type = reader.read_u16be()?;
         if data_type == 0 {
@@ -421,7 +460,7 @@ pub(crate) fn skip_data_types_response(reader: &mut TtcReader<'_>) -> Result<()>
             reader.skip(4)?;
         }
     }
-    Ok(())
+    Ok(db_time_zone)
 }
 
 #[cfg(test)]
@@ -439,7 +478,7 @@ mod tests {
             "driver name string with NUL terminator"
         );
 
-        let data_types = build_data_types_payload().expect("data types payload");
+        let data_types = build_data_types_payload(true).expect("data types payload");
         assert_eq!(data_types[0], TNS_MSG_TYPE_DATA_TYPES);
         // UTF8 charset (873) little-endian for charset and ncharset.
         assert_eq!(&data_types[1..5], &[0x69, 0x03, 0x69, 0x03]);
@@ -453,6 +492,64 @@ mod tests {
             &protocol[..]
         );
         assert_eq!(&full[FAST_AUTH_DATA_TYPES_MSG_START..], &data_types[..]);
+    }
+
+    /// Asks the server for its time zone the way Oracle's rust-oracledb does
+    /// since commit 8657a2c. Every connect path sends these bytes: the classic
+    /// handshake as a message of its own (when the server announces the
+    /// capability), password and token fast auth (also for pools, DRCP and TLS)
+    /// inside the prefix.
+    #[test]
+    fn every_handshake_asks_for_the_database_time_zone() {
+        let data_types = build_data_types_payload(true).expect("data types payload");
+        // message type, two charsets, encoding flags, then length-prefixed
+        // compile-time and runtime capabilities.
+        let compile_caps_len = usize::from(data_types[6]);
+        let runtime_caps_at = 7 + compile_caps_len;
+        let runtime_caps_len = usize::from(data_types[runtime_caps_at]);
+        let runtime_caps = &data_types[runtime_caps_at + 1..][..runtime_caps_len];
+        assert_eq!(runtime_caps[1], 0x01, "runtime capability byte 1");
+        let client_time_zone = &data_types[runtime_caps_at + 1 + runtime_caps_len..][..11];
+        assert_eq!(client_time_zone, [0x80, 0, 0, 0, 60, 60, 60, 0x80, 0, 0, 0]);
+
+        let token =
+            build_fast_auth_token_payload("u", "t", "d", 1, "c", None).expect("token fast auth");
+        let password =
+            build_fast_auth_phase_one_payload("u", "p", "m", "o", "t", 1).expect("fast auth");
+        for (name, payload) in [("password", password), ("token", token)] {
+            assert_eq!(
+                &payload[FAST_AUTH_DATA_TYPES_MSG_START..][..data_types.len()],
+                data_types,
+                "{name} fast auth"
+            );
+        }
+
+        // Without the question: only that bit and those 11 bytes differ.
+        let mut expected = data_types.clone();
+        expected[runtime_caps_at + 2] = 0;
+        let zone_at = runtime_caps_at + 1 + runtime_caps_len;
+        expected.drain(zone_at..zone_at + 11);
+        assert_eq!(
+            build_data_types_payload(false).expect("data types payload"),
+            expected
+        );
+    }
+
+    #[test]
+    fn only_an_announced_time_zone_capability_counts() {
+        for (byte, announced) in [(0, false), (1, true), (2, false), (3, true)] {
+            let bytes = protocol_info_with_runtime_caps(16, &[2, byte, 0, 1, 24, 0, 0]);
+            let (caps, announces) = skip_protocol_message(&mut TtcReader::new(&bytes))
+                .expect("protocol message")
+                .expect("capabilities");
+            assert_eq!(announces, announced, "runtime capability byte 1 = {byte}");
+            assert_eq!(caps.db_time_zone, DbTimeZone::NotReported);
+        }
+        let short = protocol_info_with_runtime_caps(16, &[2]);
+        let (_, announces) = skip_protocol_message(&mut TtcReader::new(&short))
+            .expect("protocol message")
+            .expect("capabilities");
+        assert!(!announces, "a server without that byte");
     }
 
     #[test]
@@ -572,6 +669,12 @@ mod tests {
     /// The leading fields are deliberately empty because this test targets the
     /// capability section consumed by `skip_protocol_message`.
     fn protocol_info_with_caps(field_version: u8, runtime_ttc: u8) -> Vec<u8> {
+        let mut runtime_caps = vec![0; TNS_RCAP_TTC + 1];
+        runtime_caps[TNS_RCAP_TTC] = runtime_ttc;
+        protocol_info_with_runtime_caps(field_version, &runtime_caps)
+    }
+
+    fn protocol_info_with_runtime_caps(field_version: u8, runtime_caps: &[u8]) -> Vec<u8> {
         let mut writer = TtcWriter::new();
         writer.write_u8(0); // server version (not used by the parser)
         writer.write_u8(0); // skipped server flags
@@ -587,10 +690,8 @@ mod tests {
             .write_bytes_with_length(&compile_caps)
             .expect("short compile caps");
 
-        let mut runtime_caps = vec![0; TNS_RCAP_TTC + 1];
-        runtime_caps[TNS_RCAP_TTC] = runtime_ttc;
         writer
-            .write_bytes_with_length(&runtime_caps)
+            .write_bytes_with_length(runtime_caps)
             .expect("short runtime caps");
         writer.into_bytes()
     }
@@ -601,7 +702,7 @@ mod tests {
         // message has no 32K TTC bit, so python-oracledb selects 4K strings
         // (capabilities.pyx:134-150); the Rust parser must make the same mask.
         let bytes = protocol_info_with_caps(TNS_CCAP_FIELD_VERSION_19_1_EXT_1, 0);
-        let caps = skip_protocol_message(&mut TtcReader::new(&bytes))
+        let (caps, _) = skip_protocol_message(&mut TtcReader::new(&bytes))
             .expect("19c profile decodes")
             .expect("compile caps present");
 

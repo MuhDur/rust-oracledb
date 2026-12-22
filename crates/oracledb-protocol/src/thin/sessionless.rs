@@ -160,7 +160,7 @@ pub fn parse_tpc_txn_switch_response_with_limits(
                 }
             }
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
-                if let Some(update) = skip_server_side_piggyback(&mut reader)? {
+                if let Some(update) = skip_server_side_piggyback(&mut reader)?.txn_state {
                     state = Some(update);
                 }
             }
@@ -438,7 +438,7 @@ pub fn parse_tpc_switch_response_with_limits(
                 response.context = context.to_vec();
             }
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
-                if let Some(update) = skip_server_side_piggyback(&mut reader)? {
+                if let Some(update) = skip_server_side_piggyback(&mut reader)?.txn_state {
                     response.sessionless_state = Some(update);
                 }
             }
@@ -522,18 +522,25 @@ pub fn parse_tpc_change_state_response_with_limits(
 }
 
 pub(crate) fn skip_keyword_value_pairs(reader: &mut TtcReader<'_>, num_pairs: u16) -> Result<()> {
-    read_keyword_value_pairs_for_txn_state(reader, num_pairs).map(|_| ())
+    read_session_updates(reader, num_pairs).map(|_| ())
+}
+
+/// Session state the server reports in keyword/value pairs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SessionUpdates {
+    pub(crate) txn_state: Option<SessionlessTxnState>,
+    pub(crate) container_db_id: Option<u32>,
 }
 
 /// Like [`skip_keyword_value_pairs`] but extracts the sessionless transaction
-/// state carried by the `TRANSACTION_ID` keyword (201). Reference
-/// `_process_keyword_value_pairs` calls `_update_sessionless_txn_state` on the
-/// binary value of that keyword.
-pub(crate) fn read_keyword_value_pairs_for_txn_state(
+/// state carried by the `TRANSACTION_ID` keyword (201) and the current
+/// container (177). Reference `_process_keyword_value_pairs` calls
+/// `_update_sessionless_txn_state` on the binary value of the former.
+pub(crate) fn read_session_updates(
     reader: &mut TtcReader<'_>,
     num_pairs: u16,
-) -> Result<Option<SessionlessTxnState>> {
-    let mut state = None;
+) -> Result<SessionUpdates> {
+    let mut updates = SessionUpdates::default();
     for _ in 0..num_pairs {
         if reader.read_ub2()? > 0 {
             let _text_value = reader.read_bytes()?;
@@ -543,15 +550,25 @@ pub(crate) fn read_keyword_value_pairs_for_txn_state(
             binary_value = reader.read_bytes()?;
         }
         let keyword_num = reader.read_ub2()?;
-        if keyword_num == TNS_KEYWORD_NUM_TRANSACTION_ID {
-            if let Some(binary) = binary_value.as_deref() {
+        match (keyword_num, binary_value.as_deref()) {
+            (TNS_KEYWORD_NUM_TRANSACTION_ID, Some(binary)) => {
                 if let Some(update) = decode_sessionless_txn_state(binary)? {
-                    state = Some(update);
+                    updates.txn_state = Some(update);
                 }
             }
+            (TNS_KEYWORD_NUM_CONTAINER_DB_ID, binary) => {
+                // An ID in another form becomes 0, which no database has: the
+                // session then counts as moved instead of as unchanged.
+                updates.container_db_id = Some(
+                    binary
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .map_or(0, u32::from_be_bytes),
+                );
+            }
+            _ => {}
         }
     }
-    Ok(state)
+    Ok(updates)
 }
 
 #[cfg(test)]

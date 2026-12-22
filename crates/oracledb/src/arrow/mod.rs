@@ -198,7 +198,8 @@ impl RecordBatchFetch {
         self.schema.clone()
     }
 
-    /// Fetches the next record batch; `None` once the result set is drained.
+    /// Fetches the next record batch; `None` once the result set is drained or
+    /// after a failed fetch, which closes the cursor.
     pub async fn next_batch(
         &mut self,
         cx: &asupersync::Cx,
@@ -218,7 +219,17 @@ impl RecordBatchFetch {
                     &self.columns,
                     self.last_row.as_deref(),
                 )
-                .await?;
+                .await;
+            let result = match connection.close_cursor_on_error(self.cursor_id, result) {
+                Ok(result) => result,
+                Err(err) => {
+                    // The server can give a closed cursor's number to another
+                    // statement, so it must not be used again.
+                    self.cursor_id = 0;
+                    self.more_rows = false;
+                    return Err(err);
+                }
+            };
             self.more_rows = result.more_rows;
             if result.rows.is_empty() {
                 continue;
@@ -278,7 +289,8 @@ impl crate::Connection {
             let previous = rows.last().cloned();
             let fetched = self
                 .fetch_rows_with_columns(cx, cursor_id, size, &columns, previous.as_deref())
-                .await?;
+                .await;
+            let fetched = self.close_cursor_on_error(cursor_id, fetched)?;
             more_rows = fetched.more_rows;
             rows.extend(fetched.rows);
         }
@@ -344,7 +356,8 @@ impl crate::Connection {
                 let previous = rows.last().cloned();
                 let fetched = self
                     .fetch_rows_with_columns(cx, cursor_id, size, &columns, previous.as_deref())
-                    .await?;
+                    .await;
+                let fetched = self.close_cursor_on_error(cursor_id, fetched)?;
                 more_rows = fetched.more_rows;
                 rows.extend(fetched.rows);
             }
@@ -368,11 +381,13 @@ impl crate::Connection {
         while more_rows && cursor_id != 0 {
             let page = self
                 .fetch_rows_ref(cx, cursor_id, size, previous.as_deref())
-                .await?;
+                .await;
+            let page = self.close_cursor_on_error(cursor_id, page)?;
             more_rows = page.more_rows;
             // Stream the page into the builders; `append_borrowed` returns the
             // page's last row owned (one alloc/page) for the next page's seed.
-            if let Some(last) = builder.append_borrowed(&page.batch)? {
+            let last = builder.append_borrowed(&page.batch).map_err(Into::into);
+            if let Some(last) = self.close_cursor_on_error(cursor_id, last)? {
                 previous = Some(last);
             }
         }
@@ -498,6 +513,52 @@ mod tests {
     use oracledb_protocol::vector::{
         Vector, VectorValues, VECTOR_FORMAT_BINARY, VECTOR_FORMAT_FLOAT32, VECTOR_FORMAT_FLOAT64,
     };
+
+    /// The server can give the number of the closed cursor to another
+    /// statement; a further batch would then hold that statement's rows.
+    #[test]
+    fn a_failed_page_ends_the_batch_fetch() -> crate::Result<()> {
+        use oracledb_protocol::thin::{
+            ORA_TYPE_NUM_TIMESTAMP_LTZ, TNS_DATA_FLAGS_END_OF_RESPONSE,
+            TNS_MSG_TYPE_END_OF_RESPONSE, TNS_MSG_TYPE_ROW_DATA, TNS_MSG_TYPE_ROW_HEADER,
+            TNS_PACKET_TYPE_DATA,
+        };
+        let columns = vec![column("V", ORA_TYPE_NUM_TIMESTAMP_LTZ, 0, 0)
+            .with_buffer_size(11)
+            .with_max_size(11)];
+        let schema = Arc::new(arrow_schema_for_columns(
+            &columns,
+            &ArrowFetchOptions::default(),
+        )?);
+        // One LTZ value, which the scripted connection's named zone refuses.
+        let mut page = vec![TNS_MSG_TYPE_ROW_HEADER, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0];
+        page.extend([TNS_MSG_TYPE_ROW_DATA, 7, 120, 126, 6, 1, 15, 1, 8]);
+        page.push(TNS_MSG_TYPE_END_OF_RESPONSE);
+        let page = oracledb_protocol::wire::encode_packet(
+            TNS_PACKET_TYPE_DATA,
+            0,
+            Some(TNS_DATA_FLAGS_END_OF_RESPONSE),
+            &page,
+            oracledb_protocol::wire::PacketLengthWidth::Large32,
+        )?;
+        crate::tests::with_scripted_server(vec![(1, page)], async |cx, connection| {
+            let mut fetch = RecordBatchFetch {
+                schema,
+                columns,
+                cursor_id: 42,
+                batch_size: 1,
+                pending: None,
+                last_row: None,
+                more_rows: true,
+            };
+            let error = fetch.next_batch(cx, connection).await.expect_err("refused");
+            assert!(error.to_string().contains("named region"), "{error}");
+            let next = fetch.next_batch(cx, connection).await;
+            assert!(matches!(next, Ok(None)), "{next:?}");
+            Ok(())
+        })?;
+        Ok(())
+    }
 
     fn column(name: &str, ora_type_num: u8, precision: i8, scale: i8) -> ColumnMetadata {
         ColumnMetadata::new(name, ora_type_num)

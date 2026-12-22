@@ -22,8 +22,9 @@ extern crate oraclemcp_driver_cx_protocol as oracledb_protocol;
 
 use oracledb_protocol::packet::TnsPacket;
 use oracledb_protocol::thin::{
-    classic_connect_response_is_complete, parse_accept_payload, parse_auth_response,
-    TNS_PACKET_TYPE_RESEND,
+    classic_connect_response_is_complete, data_types_response_without_time_zone_is_complete,
+    parse_accept_payload, parse_auth_response, parse_data_types_response_without_time_zone,
+    DbTimeZone, TNS_PACKET_TYPE_RESEND,
 };
 use oracledb_protocol::wire::ProtocolLimits;
 use oracledb_protocol::{ProtocolError, TNS_VERSION_MIN_ACCEPTED};
@@ -38,6 +39,9 @@ fn fixture(name: &str) -> Vec<u8> {
             include_str!("golden/pre23ai_xe18_protocol_negotiation_response.hex")
         }
         "data_types" => include_str!("golden/pre23ai_xe18_data_types_response.hex"),
+        "data_types_without_time_zone" => {
+            include_str!("golden/pre23ai_xe18_data_types_response_without_time_zone.hex")
+        }
         "auth_phase_one" => include_str!("golden/pre23ai_xe18_auth_phase_one_response.hex"),
         "auth_phase_two" => include_str!("golden/pre23ai_xe18_auth_phase_two_response.hex"),
         other => panic!("unknown fixture {other}"),
@@ -192,13 +196,67 @@ fn classic_protocol_negotiation_response_terminates_at_its_message() {
         caps.ttc_field_version > 0,
         "server must report a ttc field version"
     );
+    assert!(
+        parsed.announces_db_time_zone,
+        "runtime capability byte 1 of XE 18 is 0x01"
+    );
+    assert_eq!(caps.db_time_zone, DbTimeZone::NotReported);
 }
 
 #[test]
 fn classic_data_types_response_terminates_at_its_message() {
+    // Captured on 2026-12-22 from the XE 18 lab server with a raw socket: the
+    // driver's own CONNECT, protocol-negotiation and data-types payloads were
+    // sent, and the payload that answered the last one was saved. The request
+    // changed with Oracle's rust-oracledb commit 8657a2c, so the response now
+    // starts with the database time zone. The database was a throwaway
+    // pluggable one with DBTIMEZONE -03:30.
     let payload = fixture("data_types");
     assert_complete_only_at_full_length("data types", &payload);
-    parse_auth_response(&payload).expect("data types response parses");
+    let parsed = parse_auth_response(&payload).expect("data types response parses");
+    assert_eq!(
+        parsed.db_time_zone,
+        Some(DbTimeZone::Fixed {
+            offset_minutes: -210
+        })
+    );
+}
+
+/// A server that was not asked for its time zone answers with the type table
+/// alone. Read with the 11 bytes of a time zone in mind, the table would lose
+/// its first entries and the driver would wait for more bytes.
+#[test]
+fn data_types_response_without_time_zone_terminates_at_its_message() {
+    let payload = fixture("data_types_without_time_zone");
+    let complete = |bytes: &[u8]| {
+        data_types_response_without_time_zone_is_complete(bytes, ProtocolLimits::DEFAULT)
+            .expect("completion check")
+    };
+    assert!(complete(&payload));
+    for end in 1..payload.len() {
+        assert!(!complete(&payload[..end]), "prefix of {end} bytes");
+    }
+    let parsed = parse_data_types_response_without_time_zone(&payload, ProtocolLimits::DEFAULT)
+        .expect("data types response parses");
+    assert_eq!(parsed.db_time_zone, None);
+
+    // The same table follows the time zone in the other capture.
+    let with_time_zone = fixture("data_types");
+    assert_eq!(with_time_zone[12..], payload[1..]);
+}
+
+/// A time zone the driver cannot decode must fail the connect. If the
+/// completion check called it incomplete, the driver would wait for bytes
+/// that never come.
+#[test]
+fn malformed_database_time_zone_fails_instead_of_waiting() {
+    let mut payload = fixture("data_types");
+    payload[5] = 60 + 25; // hour field: 25 hours
+    assert!(
+        classic_connect_response_is_complete(&payload, ProtocolLimits::DEFAULT)
+            .expect("completion check")
+    );
+    assert!(parse_auth_response(&payload).is_err());
 }
 
 #[test]

@@ -21,6 +21,113 @@ pub struct AuthResponse {
     pub session_data: BTreeMap<String, String>,
     pub verifier_type: Option<u32>,
     pub capabilities: Option<ClientCapabilities>,
+    /// Database time zone, when this response carried the data-types message.
+    /// Also applied to `capabilities` when both arrive together (fast auth).
+    pub db_time_zone: Option<DbTimeZone>,
+    /// The protocol message in this response announced that the server can send
+    /// the database time zone. The classic handshake must not ask otherwise.
+    pub announces_db_time_zone: bool,
+}
+
+/// Time zone of the database (`DBTIMEZONE`), in which the server sends and
+/// expects the fields of a `TIMESTAMP WITH LOCAL TIME ZONE` value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum DbTimeZone {
+    /// A fixed offset from UTC, for example `+05:30`.
+    Fixed { offset_minutes: i32 },
+    /// A named region, for example `Europe/Vienna`; `None` when the driver does
+    /// not know the region ID the server sent. The server uses the region's
+    /// daylight saving rules but does not send them, and an hour that occurs
+    /// twice in autumn looks the same both times. The driver therefore refuses
+    /// to convert values instead of guessing.
+    NamedRegion(Option<OracleTimeZoneRegion>),
+    /// The server did not say. Assuming UTC could shift every value.
+    NotReported,
+    /// The session has moved to another container and the server did not say
+    /// which time zone that one has.
+    OtherContainer,
+}
+
+impl DbTimeZone {
+    pub const UTC: Self = Self::Fixed { offset_minutes: 0 };
+
+    /// Interprets the interval at the start of the data-types response.
+    pub(crate) fn from_wire(bytes: &[u8]) -> Result<Self> {
+        let QueryValue::IntervalDS {
+            days,
+            hours,
+            minutes,
+            ..
+        } = decode_interval_ds(bytes)?
+        else {
+            return Err(ProtocolError::TtcDecode("invalid database time zone"));
+        };
+        // For a named region the day field holds the two region bytes that
+        // also end a TIMESTAMP WITH TIME ZONE value.
+        if days != 0 {
+            let region = u16::try_from(days)
+                .ok()
+                .map(u16::to_be_bytes)
+                .filter(|[high, _]| high & TNS_HAS_REGION_ID != 0)
+                .map(|[high, low]| {
+                    (u16::from(high & !TNS_HAS_REGION_ID) << 6) | u16::from(low >> 2)
+                })
+                .and_then(|id| OracleTimeZoneRegion::from_id(id).ok());
+            return Ok(match region {
+                Some(region) if region.is_utc() => Self::UTC,
+                region => Self::NamedRegion(region),
+            });
+        }
+        let offset_minutes = hours * 60 + minutes;
+        if !valid_tz_offset_minutes(offset_minutes) {
+            return Err(ProtocolError::TtcDecode(
+                "database time zone offset out of range",
+            ));
+        }
+        Ok(Self::Fixed { offset_minutes })
+    }
+
+    /// Interprets the text of the SQL function `DBTIMEZONE`, such as `+05:30` or
+    /// `Europe/Vienna`. `None` when it is not a valid offset.
+    pub fn from_dbtimezone(text: &str) -> Option<Self> {
+        let (sign, offset) = match text.as_bytes().first()? {
+            b'+' => (1, &text[1..]),
+            b'-' => (-1, &text[1..]),
+            _ => {
+                let region =
+                    super::timezone::timezone_region_id(text).map(|id| OracleTimeZoneRegion { id });
+                return Some(match region {
+                    Some(region) if region.is_utc() => Self::UTC,
+                    region => Self::NamedRegion(region),
+                });
+            }
+        };
+        let (hours, minutes) = offset.split_once(':')?;
+        let (hours, minutes) = (hours.parse::<u8>().ok()?, minutes.parse::<u8>().ok()?);
+        let offset_minutes = sign * (i32::from(hours) * 60 + i32::from(minutes));
+        (minutes < 60 && valid_tz_offset_minutes(offset_minutes))
+            .then_some(Self::Fixed { offset_minutes })
+    }
+
+    /// Offset from UTC in minutes. Fails when it is not a known, fixed offset.
+    pub fn offset_minutes(self) -> Result<i32> {
+        match self {
+            Self::Fixed { offset_minutes } => Ok(offset_minutes),
+            Self::NamedRegion(region) => Err(ProtocolError::NamedDbTimeZone {
+                region: region
+                    .and_then(|region| region.name().ok())
+                    .unwrap_or("unknown"),
+            }),
+            Self::NotReported => Err(ProtocolError::UnknownDbTimeZone {
+                reason: "the server did not report the database time zone",
+            }),
+            Self::OtherContainer => Err(ProtocolError::UnknownDbTimeZone {
+                reason: "the session moved to another container, which can have another time \
+                         zone; open a new connection to that container",
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +137,9 @@ pub struct ClientCapabilities {
     /// Database character set id from the protocol-info response. Charset
     /// ids >= 800 are multi-byte (drives direct path CLOB form selection).
     pub charset_id: u16,
+    /// Database time zone (`DBTIMEZONE`) from the data-types response, needed
+    /// to read and write `TIMESTAMP WITH LOCAL TIME ZONE` values.
+    pub db_time_zone: DbTimeZone,
 }
 
 impl Default for ClientCapabilities {
@@ -39,6 +149,7 @@ impl Default for ClientCapabilities {
             max_string_size: 32_767,
             // AL32UTF8: the charset the thin protocol always negotiates
             charset_id: 873,
+            db_time_zone: DbTimeZone::UTC,
         }
     }
 }
@@ -300,6 +411,9 @@ pub struct ObjectValue {
     pub schema: Option<String>,
     pub type_name: Option<String>,
     pub packed_data: Vec<u8>,
+    /// Database time zone of the connection the image came from. The image
+    /// stores `TIMESTAMP WITH LOCAL TIME ZONE` attributes in this zone.
+    pub db_time_zone: DbTimeZone,
 }
 
 /// Heap payload of [`QueryValue::Lob`] (LOB / BFILE locator). Boxed out of the
@@ -338,6 +452,24 @@ impl OracleTimeZoneRegion {
     /// The known region name. This does not resolve an offset or local time.
     pub fn name(self) -> Result<&'static str> {
         super::timezone::timezone_region_name(self.id)
+    }
+
+    /// Whether the region is another name for UTC, now and in the past.
+    fn is_utc(self) -> bool {
+        self.name().is_ok_and(|name| {
+            matches!(
+                name.strip_prefix("Etc/").unwrap_or(name),
+                "UTC"
+                    | "UCT"
+                    | "Universal"
+                    | "Zulu"
+                    | "Greenwich"
+                    | "GMT"
+                    | "GMT0"
+                    | "GMT+0"
+                    | "GMT-0"
+            )
+        })
     }
 }
 
@@ -866,6 +998,14 @@ pub enum BindValue {
         minute: u8,
         second: u8,
     },
+    /// A `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE` (sent with offset `+00:00`)
+    /// or `TIMESTAMP WITH LOCAL TIME ZONE` value, chosen by `ora_type_num`.
+    ///
+    /// For `TIMESTAMP WITH LOCAL TIME ZONE` the fields are UTC, as they are
+    /// when such a value is read back, whatever the session or database time
+    /// zone is. If the database time zone is a named region, sending the value
+    /// fails with [`ProtocolError::NamedDbTimeZone`]; bind a
+    /// [`BindValue::TimestampTz`] there instead, which Oracle converts itself.
     Timestamp {
         ora_type_num: u8,
         year: i32,
@@ -1044,6 +1184,10 @@ pub struct QueryResult {
     /// protocol.pyx `_process_call_status`). `None` when the response carried no
     /// STATUS message (the caller then leaves the flag unchanged).
     pub txn_in_progress: Option<bool>,
+    /// Database ID of the container the session is in after this call, when the
+    /// server reported it (it does when a statement, also inside PL/SQL, changes
+    /// the container). Equals `AUTH_DB_ID` of the login unless the session moved.
+    pub container_db_id: Option<u32>,
 }
 
 impl QueryResult {
@@ -1165,6 +1309,9 @@ pub struct ExecuteOptions {
     /// Negotiated maximum non-LONG string/raw bind size from server capabilities.
     /// STANDARD databases report 4000; 32K-capable databases report 32767.
     pub(crate) max_string_size: u32,
+    /// Database time zone of the connection, in which `TIMESTAMP WITH LOCAL
+    /// TIME ZONE` binds are sent. The driver sets it from the handshake.
+    pub(crate) db_time_zone: DbTimeZone,
 }
 
 impl Default for ExecuteOptions {
@@ -1184,6 +1331,7 @@ impl Default for ExecuteOptions {
             no_prefetch: false,
             registration_id: 0,
             max_string_size: 32_767,
+            db_time_zone: DbTimeZone::UTC,
         }
     }
 }
@@ -1326,6 +1474,16 @@ impl ExecuteOptions {
     #[must_use]
     pub fn with_max_string_size(mut self, max_string_size: u32) -> Self {
         self.max_string_size = max_string_size;
+        self
+    }
+
+    pub fn db_time_zone(&self) -> DbTimeZone {
+        self.db_time_zone
+    }
+
+    #[must_use]
+    pub fn with_db_time_zone(mut self, db_time_zone: DbTimeZone) -> Self {
+        self.db_time_zone = db_time_zone;
         self
     }
 }

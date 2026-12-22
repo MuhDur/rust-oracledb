@@ -307,6 +307,7 @@ pub fn oraclemcp_driver_cx::Connection::close_cursor(&mut self, u32)
 pub async fn oraclemcp_driver_cx::Connection::commit(&mut self, &asupersync::cx::cx::Cx) -> oraclemcp_driver_cx::Result<()>
 pub async fn oraclemcp_driver_cx::Connection::connect(&asupersync::cx::cx::Cx, oraclemcp_driver_cx::ConnectOptions) -> oraclemcp_driver_cx::Result<Self>
 pub async fn oraclemcp_driver_cx::Connection::create_temp_lob(&mut self, &asupersync::cx::cx::Cx, u8, u8) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx_protocol::thin::types::LobReadResult>
+pub fn oraclemcp_driver_cx::Connection::db_time_zone(&self) -> oraclemcp_driver_cx_protocol::thin::types::DbTimeZone
 pub fn oraclemcp_driver_cx::Connection::db_unique_name(&self) -> &str
 pub async fn oraclemcp_driver_cx::Connection::define_and_fetch_rows_with_columns(&mut self, &asupersync::cx::cx::Cx, u32, u32, &[oraclemcp_driver_cx_protocol::thin::types::ColumnMetadata], core::option::Option<&[core::option::Option<oraclemcp_driver_cx_protocol::thin::types::QueryValue>]>) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx_protocol::thin::types::QueryResult>
 pub async fn oraclemcp_driver_cx::Connection::describe_object_type(&mut self, &asupersync::cx::cx::Cx, &str, &str) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx::ObjectType>
@@ -1124,6 +1125,7 @@ pub fn oraclemcp_driver_cx::Connection::close_cursor(&mut self, u32)
 pub async fn oraclemcp_driver_cx::Connection::commit(&mut self, &asupersync::cx::cx::Cx) -> oraclemcp_driver_cx::Result<()>
 pub async fn oraclemcp_driver_cx::Connection::connect(&asupersync::cx::cx::Cx, oraclemcp_driver_cx::ConnectOptions) -> oraclemcp_driver_cx::Result<Self>
 pub async fn oraclemcp_driver_cx::Connection::create_temp_lob(&mut self, &asupersync::cx::cx::Cx, u8, u8) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx_protocol::thin::types::LobReadResult>
+pub fn oraclemcp_driver_cx::Connection::db_time_zone(&self) -> oraclemcp_driver_cx_protocol::thin::types::DbTimeZone
 pub fn oraclemcp_driver_cx::Connection::db_unique_name(&self) -> &str
 pub async fn oraclemcp_driver_cx::Connection::define_and_fetch_rows_with_columns(&mut self, &asupersync::cx::cx::Cx, u32, u32, &[oraclemcp_driver_cx_protocol::thin::types::ColumnMetadata], core::option::Option<&[core::option::Option<oraclemcp_driver_cx_protocol::thin::types::QueryValue>]>) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx_protocol::thin::types::QueryResult>
 pub async fn oraclemcp_driver_cx::Connection::describe_object_type(&mut self, &asupersync::cx::cx::Cx, &str, &str) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx::ObjectType>

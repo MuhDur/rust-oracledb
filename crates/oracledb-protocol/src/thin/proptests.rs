@@ -17,13 +17,13 @@
 
 use super::codecs::{
     decode_binary_double, decode_binary_float, decode_datetime_value, decode_interval_ds,
-    decode_interval_ym, decode_number_value, decode_text_value, encode_binary_double,
-    encode_binary_float, encode_interval_ds, encode_interval_ym, encode_number_text,
-    encode_oracle_date, encode_oracle_timestamp, encode_oracle_timestamp_tz,
-    encode_oracle_timestamp_tz_with_offset,
+    decode_interval_ym, decode_number_value, decode_text_value, decode_timestamp_ltz_value,
+    encode_binary_double, encode_binary_float, encode_interval_ds, encode_interval_ym,
+    encode_number_text, encode_oracle_date, encode_oracle_timestamp, encode_oracle_timestamp_ltz,
+    encode_oracle_timestamp_tz, encode_oracle_timestamp_tz_with_offset,
 };
 use super::constants::CS_FORM_NCHAR;
-use super::types::QueryValue;
+use super::types::{DbTimeZone, QueryValue};
 use proptest::prelude::*;
 
 // proptest's default is 256 cases per property; we raise it for the scalar
@@ -391,6 +391,82 @@ proptest! {
         let back = super::codecs::adjust_datetime_by_minutes(y2, mo2, d2, h2, mi2, s2, -offset)
             .expect("back shift");
         prop_assert_eq!(back, (y, mo, d, h, mi, s));
+    }
+}
+
+/// Minutes on a continuous time line for a date in Oracle's calendar (Julian
+/// up to 1582-10-04, then Gregorian), by the textbook Julian day formula and
+/// so independent of the codec. `None` for a date the calendar does not have.
+fn oracle_minutes(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> Option<i64> {
+    let gregorian = (year, month, day) >= (1582, 10, 15);
+    if !gregorian && (year, month, day) > (1582, 10, 4) {
+        return None;
+    }
+    let day_number = |y: i64, m: i64, d: i64| {
+        let a = (14 - m) / 12;
+        let (y, m) = (y + 4800 - a, m + 12 * a - 3);
+        let days = d + (153 * m + 2) / 5 + 365 * y + y / 4;
+        if gregorian {
+            days - y / 100 + y / 400 - 32_045
+        } else {
+            days - 32_083
+        }
+    };
+    // Oracle's BC leap years are -4, -8, ... (a live server accepts
+    // -0004-02-29), not 1 BC, 5 BC, ... as in astronomy. So the year goes into
+    // the formula as it is, and the 366 days of the missing year 0 are closed.
+    let gap = if year < 0 { 366 } else { 0 };
+    let (y, m) = (i64::from(year), i64::from(month));
+    let date = day_number(y, m, i64::from(day));
+    let next_month = if m == 12 {
+        day_number(y + 1, 1, 1)
+    } else {
+        day_number(y, m + 1, 1)
+    };
+    (date < next_month).then(|| (date + gap) * 1_440 + i64::from(hour) * 60 + i64::from(minute))
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// TIMESTAMP WITH LOCAL TIME ZONE: decoding moves the value by exactly the
+    /// database offset, and encoding the result gives the same bytes again.
+    #[test]
+    fn timestamp_ltz_shift_is_exact_and_reversible(
+        year in prop_oneof![-4711i32..=-1, 1i32..=9999, 1580i32..=1584, Just(-1), Just(1)],
+        month in 1u8..=12,
+        day in prop_oneof![1u8..=31, Just(1), 28u8..=31],
+        (hour, minute, second) in (0u8..=23, 0u8..=59, 0u8..=59),
+        nanosecond in 0u32..=999_999_999,
+        // Any offset, and the quarter-hour offsets real databases have.
+        offset_minutes in prop_oneof![-1439i32..=1439, (-48i32..=56).prop_map(|q| q * 15)],
+    ) {
+        let local = oracle_minutes(year, month, day, hour, minute);
+        prop_assume!(local.is_some());
+        let zone = DbTimeZone::Fixed { offset_minutes };
+        let wire = encode_oracle_timestamp(year, month, day, hour, minute, second, nanosecond)
+            .expect("encode wire value");
+
+        let decoded = decode_timestamp_ltz_value(&wire, zone).expect("decode");
+        let QueryValue::DateTime {
+            year: y,
+            month: mo,
+            day: d,
+            hour: h,
+            minute: mi,
+            second: s,
+            nanosecond: ns,
+        } = decoded
+        else {
+            panic!("LTZ must decode to DateTime, got {decoded:?}");
+        };
+        let utc = oracle_minutes(y, mo, d, h, mi).expect("decoded date exists");
+        prop_assert_eq!(utc, local.expect("assumed") - i64::from(offset_minutes));
+        prop_assert_eq!((s, ns), (second, nanosecond));
+        prop_assert_eq!(
+            encode_oracle_timestamp_ltz(y, mo, d, h, mi, s, ns, zone).expect("encode"),
+            wire
+        );
     }
 }
 

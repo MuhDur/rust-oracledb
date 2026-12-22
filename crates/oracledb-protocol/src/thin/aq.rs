@@ -192,7 +192,8 @@ pub enum AqDeqPayload {
     /// JSON decoded from OSON.
     Json(OsonValue),
     /// Object payload: the raw packed image (unpacked by the shim against the
-    /// queue's payload type).
+    /// queue's payload type). To decode it, put it into an
+    /// [`ObjectValue`] with the connection's time zone.
     Object(Vec<u8>),
 }
 
@@ -1073,6 +1074,7 @@ mod tests {
             ttc_field_version: FV,
             max_string_size: 32767,
             charset_id: 873,
+            db_time_zone: DbTimeZone::UTC,
         }
     }
 
@@ -1347,6 +1349,7 @@ mod tests {
             ttc_field_version: fv,
             max_string_size: 32767,
             charset_id: 873,
+            db_time_zone: DbTimeZone::UTC,
         }
     }
 

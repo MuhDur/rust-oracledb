@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use asupersync::Cx;
 use oracledb::protocol::thin::{
     dbobject_attr_max_size, dbobject_attr_public_precision_scale, dbobject_rowtype_attr_max_size,
-    public_dbtype_name_from_oracle_type_name, BindValue, QueryValue, CS_FORM_IMPLICIT,
+    public_dbtype_name_from_oracle_type_name, BindValue, DbTimeZone, QueryValue, CS_FORM_IMPLICIT,
     CS_FORM_NCHAR, ORA_TYPE_NUM_BLOB, ORA_TYPE_NUM_CLOB, ORA_TYPE_NUM_CURSOR, ORA_TYPE_NUM_NUMBER,
     ORA_TYPE_NUM_RAW,
 };
@@ -391,6 +391,11 @@ impl ThinConnImpl {
         f(connection).map_err(runtime_error)
     }
 
+    /// Database time zone, for `TIMESTAMP WITH LOCAL TIME ZONE` attributes.
+    fn db_time_zone(&self) -> PyResult<DbTimeZone> {
+        self.with_connection(|connection| Ok(connection.db_time_zone()))
+    }
+
     /// Build the connect options for the CQN background ("emon") connection:
     /// the retained primary options with `(SERVER=emon)` injected. Errors if the
     /// primary connect options were never recorded (connection not established).
@@ -537,6 +542,7 @@ impl ThinConnImpl {
                     ),
                     precision,
                     scale,
+                    db_time_zone: self.db_time_zone()?,
                 })
             })
             .collect()
@@ -604,6 +610,7 @@ impl ThinConnImpl {
                     ),
                     precision,
                     scale,
+                    db_time_zone: self.db_time_zone()?,
                 })
             })
             .collect()
@@ -661,6 +668,7 @@ impl ThinConnImpl {
                     ),
                     precision,
                     scale,
+                    db_time_zone: self.db_time_zone()?,
                 })
             })
             .collect()
@@ -730,6 +738,7 @@ impl ThinConnImpl {
             ),
             precision,
             scale,
+            db_time_zone: self.db_time_zone()?,
         };
         let max_num_elements = row.get(5).and_then(query_value_to_u32).unwrap_or(0);
         Ok((Some(element_metadata), max_num_elements, false))
@@ -797,6 +806,7 @@ impl ThinConnImpl {
             ),
             precision,
             scale,
+            db_time_zone: self.db_time_zone()?,
         };
         let max_num_elements = row.get(6).and_then(query_value_to_u32).unwrap_or(0);
         let coll_type = row

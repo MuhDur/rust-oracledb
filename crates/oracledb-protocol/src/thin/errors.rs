@@ -29,6 +29,7 @@ impl ServerErrorInfo {
             row_count: self.row_count,
             rowid: self.rowid,
             array_dml_row_counts: None,
+            container_db_id: None,
         }
     }
 }
@@ -178,15 +179,12 @@ pub(crate) fn read_rowid(reader: &mut TtcReader<'_>) -> Result<Option<String>> {
     Ok(encode_rowid(rba, partition_id, block_num, slot_num))
 }
 
-/// Process a server-side piggyback, returning any sessionless transaction
-/// state update carried by the SYNC piggyback's `TRANSACTION_ID` keyword
-/// (reference messages/base.pyx `_process_server_side_piggyback`). Most callers
-/// discard the result with `?;`.
-pub(crate) fn skip_server_side_piggyback(
-    reader: &mut TtcReader<'_>,
-) -> Result<Option<SessionlessTxnState>> {
+/// Process a server-side piggyback, returning the session state carried by a
+/// SYNC piggyback's keywords (reference messages/base.pyx
+/// `_process_server_side_piggyback`). Most callers discard the result with `?;`.
+pub(crate) fn skip_server_side_piggyback(reader: &mut TtcReader<'_>) -> Result<SessionUpdates> {
     let opcode = reader.read_u8()?;
-    let mut txn_state = None;
+    let mut updates = SessionUpdates::default();
     match opcode {
         TNS_SERVER_PIGGYBACK_LTXID => {
             let _ltxid = reader.read_bytes_with_length()?;
@@ -201,7 +199,7 @@ pub(crate) fn skip_server_side_piggyback(
             reader.skip(1)?;
             let num_elements = reader.read_ub2()?;
             reader.skip(1)?;
-            txn_state = read_keyword_value_pairs_for_txn_state(reader, num_elements)?;
+            updates = read_session_updates(reader, num_elements)?;
             let _flags = reader.read_ub4()?;
         }
         TNS_SERVER_PIGGYBACK_EXT_SYNC => {
@@ -245,7 +243,7 @@ pub(crate) fn skip_server_side_piggyback(
         }
         _ => return Err(ProtocolError::UnsupportedFeature("server-side piggyback")),
     }
-    Ok(txn_state)
+    Ok(updates)
 }
 
 pub(crate) fn has_u8_flag(flags: u8, mask: u8) -> bool {
@@ -259,6 +257,22 @@ pub(crate) fn has_u32_flag(flags: u32, mask: u32) -> bool {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_container_id_is_not_ignored() {
+        for value in [None, Some(&[1, 2, 3][..]), Some(&[0; 8][..])] {
+            let mut writer = TtcWriter::new();
+            writer.write_ub2(0); // no text
+            writer.write_ub2(value.map_or(0, |bytes| bytes.len() as u16));
+            if let Some(bytes) = value {
+                writer.write_bytes_with_length(bytes).expect("value");
+            }
+            writer.write_ub2(TNS_KEYWORD_NUM_CONTAINER_DB_ID);
+            let bytes = writer.into_bytes();
+            let updates = read_session_updates(&mut TtcReader::new(&bytes), 1).expect("pairs");
+            assert_eq!(updates.container_db_id, Some(0), "{value:?}");
+        }
+    }
 
     #[test]
     fn ltxid_and_replay_context_use_ub4_then_chunked_bytes() {
@@ -285,7 +299,7 @@ mod boundary_tests {
                 let mut reader = TtcReader::new(&bytes);
                 assert_eq!(
                     skip_server_side_piggyback(&mut reader).expect("decode context"),
-                    None
+                    SessionUpdates::default()
                 );
                 assert_eq!(
                     reader.read_u8().expect("next message"),

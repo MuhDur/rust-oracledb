@@ -15,9 +15,9 @@
 
 use crate::thin::{
     encode_binary_double, encode_binary_float, encode_number_text, encode_oracle_date,
-    encode_oracle_timestamp, encode_oracle_timestamp_tz, parse_column_metadata,
-    parse_server_error_info, skip_server_side_piggyback, ClientCapabilities, ColumnMetadata,
-    CS_FORM_IMPLICIT, CS_FORM_NCHAR, ORA_TYPE_NUM_BINARY_DOUBLE, ORA_TYPE_NUM_BINARY_FLOAT,
+    encode_timestamp_bind, parse_column_metadata, parse_server_error_info,
+    skip_server_side_piggyback, ClientCapabilities, ColumnMetadata, DbTimeZone, CS_FORM_IMPLICIT,
+    CS_FORM_NCHAR, ORA_TYPE_NUM_BINARY_DOUBLE, ORA_TYPE_NUM_BINARY_FLOAT,
     ORA_TYPE_NUM_BINARY_INTEGER, ORA_TYPE_NUM_BLOB, ORA_TYPE_NUM_BOOLEAN, ORA_TYPE_NUM_CHAR,
     ORA_TYPE_NUM_CLOB, ORA_TYPE_NUM_DATE, ORA_TYPE_NUM_LONG, ORA_TYPE_NUM_LONG_RAW,
     ORA_TYPE_NUM_NUMBER, ORA_TYPE_NUM_RAW, ORA_TYPE_NUM_TIMESTAMP, ORA_TYPE_NUM_TIMESTAMP_LTZ,
@@ -367,6 +367,7 @@ pub use parse_direct_path_simple_response_with_limits as parse_direct_path_op_re
 ///
 /// `Bytes` carries the on-the-wire byte payload for VARCHAR/CHAR/LONG (text
 /// already encoded per the column's charset form) and RAW/LONG RAW columns.
+/// `DateTime` for a `TIMESTAMP WITH LOCAL TIME ZONE` column holds UTC fields.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DirectPathColumnValue {
     Null,
@@ -494,6 +495,7 @@ impl DirectPathPieceBuffer {
         metadata: &ColumnMetadata,
         value: &DirectPathColumnValue,
         row_num: u64,
+        db_time_zone: DbTimeZone,
     ) -> Result<()> {
         let Some(state) = self.current.as_mut() else {
             return Err(ProtocolError::TtcDecode(
@@ -598,7 +600,10 @@ impl DirectPathPieceBuffer {
                     }
                     // the protocol requires a timestamp with zero fractional
                     // seconds to be transmitted as a 7-byte date
-                    ORA_TYPE_NUM_TIMESTAMP | ORA_TYPE_NUM_TIMESTAMP_LTZ => encode_oracle_timestamp(
+                    ORA_TYPE_NUM_TIMESTAMP
+                    | ORA_TYPE_NUM_TIMESTAMP_LTZ
+                    | ORA_TYPE_NUM_TIMESTAMP_TZ => encode_timestamp_bind(
+                        metadata.ora_type_num,
                         *year,
                         *month,
                         *day,
@@ -606,15 +611,7 @@ impl DirectPathPieceBuffer {
                         *minute,
                         *second,
                         *nanosecond,
-                    )?,
-                    ORA_TYPE_NUM_TIMESTAMP_TZ => encode_oracle_timestamp_tz(
-                        *year,
-                        *month,
-                        *day,
-                        *hour,
-                        *minute,
-                        *second,
-                        *nanosecond,
+                        db_time_zone,
                     )?,
                     _ => {
                         return Err(ProtocolError::TtcDecode(
@@ -792,10 +789,14 @@ pub struct DirectPathStream {
 /// `first_row_num` is the 1-based number of the first row in this batch for
 /// error reporting; the reference keeps a running row counter across batches
 /// of a single `direct_path_load` call.
+///
+/// `db_time_zone` is the database time zone of the connection. Values for a
+/// `TIMESTAMP WITH LOCAL TIME ZONE` column are UTC and are converted to it.
 pub fn encode_direct_path_rows(
     column_metadata: &[ColumnMetadata],
     rows: &[Vec<DirectPathColumnValue>],
     first_row_num: u64,
+    db_time_zone: DbTimeZone,
 ) -> Result<DirectPathStream> {
     let mut buffer = DirectPathPieceBuffer::new();
     for (row_index, row) in rows.iter().enumerate() {
@@ -807,7 +808,7 @@ pub fn encode_direct_path_rows(
         let row_num = first_row_num + row_index as u64;
         buffer.start_row()?;
         for (metadata, value) in column_metadata.iter().zip(row) {
-            buffer.add_column_value(metadata, value, row_num)?;
+            buffer.add_column_value(metadata, value, row_num, db_time_zone)?;
         }
         buffer.finish_row()?;
     }
@@ -1046,6 +1047,41 @@ mod tests {
     }
 
     #[test]
+    fn direct_path_ltz_values_are_loaded_in_the_database_time_zone() {
+        let encode = |ora_type_num, (hour, minute), db_time_zone| {
+            let columns = [column("V", ora_type_num, 11, true)];
+            let value = DirectPathColumnValue::DateTime {
+                year: 2026,
+                month: 6,
+                day: 1,
+                hour,
+                minute,
+                second: 7,
+                nanosecond: 250_000_000,
+            };
+            encode_direct_path_rows(&columns, &[vec![value]], 1, db_time_zone)
+        };
+        let zone = DbTimeZone::Fixed {
+            offset_minutes: 345,
+        };
+        assert_eq!(
+            encode(ORA_TYPE_NUM_TIMESTAMP_LTZ, (12, 0), zone).expect("LTZ row"),
+            encode(ORA_TYPE_NUM_TIMESTAMP_LTZ, (17, 45), DbTimeZone::UTC).expect("UTC row")
+        );
+
+        // A plain TIMESTAMP has no zone, whatever the database's is.
+        let region = DbTimeZone::NamedRegion(None);
+        assert_eq!(
+            encode(ORA_TYPE_NUM_TIMESTAMP, (12, 0), region).expect("TIMESTAMP row"),
+            encode(ORA_TYPE_NUM_TIMESTAMP, (12, 0), DbTimeZone::UTC).expect("UTC row")
+        );
+        assert!(matches!(
+            encode(ORA_TYPE_NUM_TIMESTAMP_LTZ, (12, 0), region),
+            Err(ProtocolError::NamedDbTimeZone { .. })
+        ));
+    }
+
+    #[test]
     fn prepare_payload_matches_reference_layout() {
         let payload = build_direct_path_prepare_payload(
             "pythontest",
@@ -1108,7 +1144,8 @@ mod tests {
             DirectPathColumnValue::Number("1".into()),
             DirectPathColumnValue::Bytes(b"alpha".to_vec()),
         ]];
-        let stream = encode_direct_path_rows(&columns, &rows, 1).expect("stream should encode");
+        let stream = encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC)
+            .expect("stream should encode");
         assert_eq!(stream.pieces.len(), 1);
         let piece = &stream.pieces[0];
         assert_eq!(
@@ -1132,7 +1169,8 @@ mod tests {
     fn long_column_clears_fast_flag() {
         let columns = vec![column("WIDE", ORA_TYPE_NUM_LONG, 0, false)];
         let rows = vec![vec![DirectPathColumnValue::Bytes(vec![b'x'; 10])]];
-        let stream = encode_direct_path_rows(&columns, &rows, 1).expect("stream should encode");
+        let stream = encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC)
+            .expect("stream should encode");
         assert_eq!(stream.pieces.len(), 1);
         assert_eq!(
             stream.pieces[0].flags(),
@@ -1146,7 +1184,8 @@ mod tests {
     fn null_values_encode_as_null_indicator() {
         let columns = vec![column("SALARY", ORA_TYPE_NUM_NUMBER, 0, true)];
         let rows = vec![vec![DirectPathColumnValue::Null]];
-        let stream = encode_direct_path_rows(&columns, &rows, 1).expect("stream should encode");
+        let stream = encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC)
+            .expect("stream should encode");
         assert_eq!(stream.pieces[0].data(), &[0xff]);
         assert_eq!(stream.pieces[0].num_segments(), 1);
     }
@@ -1155,7 +1194,8 @@ mod tests {
     fn null_into_not_null_column_raises_dpy_8001() {
         let columns = vec![column("NAME", ORA_TYPE_NUM_VARCHAR, 100, false)];
         let rows = vec![vec![DirectPathColumnValue::Null]];
-        let err = encode_direct_path_rows(&columns, &rows, 1).expect_err("nulls must be rejected");
+        let err = encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC)
+            .expect_err("nulls must be rejected");
         assert!(
             err.to_string().starts_with("DPY-8001:"),
             "unexpected error: {err}"
@@ -1168,7 +1208,8 @@ mod tests {
     fn oversized_value_raises_dpy_8000() {
         let columns = vec![column("NAME", ORA_TYPE_NUM_VARCHAR, 4, false)];
         let rows = vec![vec![DirectPathColumnValue::Bytes(b"toolong".to_vec())]];
-        let err = encode_direct_path_rows(&columns, &rows, 3).expect_err("size must be enforced");
+        let err = encode_direct_path_rows(&columns, &rows, 3, DbTimeZone::UTC)
+            .expect_err("size must be enforced");
         assert!(
             err.to_string().starts_with("DPY-8000:"),
             "unexpected error: {err}"
@@ -1182,7 +1223,8 @@ mod tests {
         let columns = vec![column("WIDE", ORA_TYPE_NUM_VARCHAR, 1000, false)];
         let value = vec![b'q'; 600];
         let rows = vec![vec![DirectPathColumnValue::Bytes(value.clone())]];
-        let stream = encode_direct_path_rows(&columns, &rows, 1).expect("stream should encode");
+        let stream = encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC)
+            .expect("stream should encode");
         assert_eq!(stream.pieces.len(), 1);
         let piece = &stream.pieces[0];
         assert_eq!(piece.num_segments(), 1);
@@ -1196,7 +1238,8 @@ mod tests {
         let columns = vec![column("WIDE", ORA_TYPE_NUM_LONG, 0, false)];
         let total = TNS_DPLS_MAX_PIECE_SIZE + 100;
         let rows = vec![vec![DirectPathColumnValue::Bytes(vec![b'z'; total])]];
-        let stream = encode_direct_path_rows(&columns, &rows, 1).expect("stream should encode");
+        let stream = encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC)
+            .expect("stream should encode");
         assert_eq!(stream.pieces.len(), 2);
         let first = &stream.pieces[0];
         let second = &stream.pieces[1];
@@ -1228,7 +1271,8 @@ mod tests {
             .collect();
         let row: Vec<DirectPathColumnValue> =
             (0..300).map(|_| DirectPathColumnValue::Null).collect();
-        let stream = encode_direct_path_rows(&columns, &[row], 1).expect("stream should encode");
+        let stream = encode_direct_path_rows(&columns, &[row], 1, DbTimeZone::UTC)
+            .expect("stream should encode");
         assert_eq!(stream.pieces.len(), 2);
         assert_eq!(stream.pieces[0].num_segments(), 255);
         assert_eq!(stream.pieces[1].num_segments(), 45);
@@ -1250,7 +1294,8 @@ mod tests {
             second: 5,
             nanosecond: 0,
         }]];
-        let stream = encode_direct_path_rows(&columns, &rows, 1).expect("stream should encode");
+        let stream = encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC)
+            .expect("stream should encode");
         assert_eq!(
             stream.pieces[0].data(),
             &[7, 120, 124, 1, 2, 4, 5, 6],
@@ -1265,7 +1310,8 @@ mod tests {
             vec![DirectPathColumnValue::Boolean(true)],
             vec![DirectPathColumnValue::Boolean(false)],
         ];
-        let stream = encode_direct_path_rows(&columns, &rows, 1).expect("stream should encode");
+        let stream = encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC)
+            .expect("stream should encode");
         assert_eq!(stream.pieces[0].data(), &[2, 1, 1]);
         assert_eq!(stream.pieces[1].data(), &[1, 0]);
     }
@@ -1277,7 +1323,7 @@ mod tests {
             column("B", ORA_TYPE_NUM_NUMBER, 0, true),
         ];
         let rows = vec![vec![DirectPathColumnValue::Null]];
-        assert!(encode_direct_path_rows(&columns, &rows, 1).is_err());
+        assert!(encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC).is_err());
     }
 
     #[test]
@@ -1380,7 +1426,8 @@ mod tests {
     fn load_stream_payload_header_matches_reference_layout() {
         let columns = vec![column("ID", ORA_TYPE_NUM_NUMBER, 0, false)];
         let rows = vec![vec![DirectPathColumnValue::Number("1".into())]];
-        let stream = encode_direct_path_rows(&columns, &rows, 1).expect("stream should encode");
+        let stream = encode_direct_path_rows(&columns, &rows, 1, DbTimeZone::UTC)
+            .expect("stream should encode");
         let payload =
             build_direct_path_load_stream_payload(1, &stream, 11).expect("payload should build");
         let mut expected = vec![

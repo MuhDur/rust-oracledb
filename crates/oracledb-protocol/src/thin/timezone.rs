@@ -16,6 +16,13 @@ pub(super) fn timezone_region_name(region_id: u16) -> Result<&'static str> {
         })
 }
 
+pub(super) fn timezone_region_id(name: &str) -> Option<u16> {
+    REGION_NAMES
+        .iter()
+        .find(|(_, known)| known.eq_ignore_ascii_case(name))
+        .map(|(id, _)| *id)
+}
+
 const REGION_NAMES: &[(u16, &str)] = &[
     (1, "Etc/GMT"),
     (2, "Etc/GMT-14"),

@@ -347,6 +347,7 @@ pub fn build_execute_payload_with_bind_rows_and_options_with_seq(
             bind_rows,
             is_plsql,
             exec_options.max_string_size,
+            exec_options.db_time_zone,
             ttc_field_version,
         )?;
     }
@@ -358,6 +359,7 @@ pub(crate) fn write_bind_params(
     bind_rows: &[Vec<BindValue>],
     is_plsql: bool,
     max_string_size: u32,
+    db_time_zone: DbTimeZone,
     ttc_field_version: u8,
 ) -> Result<()> {
     let Some(first_row) = bind_rows.first() else {
@@ -383,7 +385,7 @@ pub(crate) fn write_bind_params(
                 .get(index)
                 .copied()
                 .unwrap_or((ORA_TYPE_NUM_VARCHAR, CS_FORM_IMPLICIT, 1));
-            write_bind_value(writer, value, csfrm)?;
+            write_bind_value(writer, value, csfrm, db_time_zone)?;
         }
     }
     Ok(())
@@ -513,6 +515,43 @@ mod tests {
             field_version,
         )
         .expect("execute payload")
+    }
+
+    #[test]
+    fn ltz_binds_are_sent_in_the_database_time_zone() {
+        let row = vec![BindValue::Timestamp {
+            ora_type_num: ORA_TYPE_NUM_TIMESTAMP_LTZ,
+            year: 2026,
+            month: 6,
+            day: 1,
+            hour: 20,
+            minute: 0,
+            second: 7,
+            nanosecond: 500_000_000,
+        }];
+        let build = |db_time_zone| {
+            build_execute_payload_with_bind_rows_and_options_with_seq(
+                "begin p(:1); end;",
+                0,
+                7,
+                false,
+                std::slice::from_ref(&row),
+                ExecuteOptions::default().with_db_time_zone(db_time_zone),
+                TNS_CCAP_FIELD_VERSION_23_1,
+            )
+        };
+        for (offset_minutes, day, hour, minute) in
+            [(0, 1, 20, 0), (345, 2, 1, 45), (-210, 1, 16, 30)]
+        {
+            let payload = build(DbTimeZone::Fixed { offset_minutes }).expect("payload");
+            let wire = encode_oracle_timestamp(2026, 6, day, hour, minute, 7, 500_000_000)
+                .expect("wire value");
+            find_subslice(&payload, &wire, "bind value in the database time zone");
+        }
+        assert!(matches!(
+            build(DbTimeZone::NamedRegion(None)),
+            Err(ProtocolError::NamedDbTimeZone { region: "unknown" })
+        ));
     }
 
     // Reference messages/execute.pyx:172-180 gates the al8sqlsig block on

@@ -1085,7 +1085,12 @@ pub(crate) fn bind_metadata(value: &BindValue) -> (u8, u8, u32) {
         .unwrap_or((ORA_TYPE_NUM_VARCHAR, CS_FORM_IMPLICIT, 1))
 }
 
-pub(crate) fn write_bind_value(writer: &mut TtcWriter, value: &BindValue, csfrm: u8) -> Result<()> {
+pub(crate) fn write_bind_value(
+    writer: &mut TtcWriter,
+    value: &BindValue,
+    csfrm: u8,
+    db_time_zone: DbTimeZone,
+) -> Result<()> {
     match value {
         BindValue::TypedNull {
             ora_type_num: ORA_TYPE_NUM_CURSOR,
@@ -1119,7 +1124,7 @@ pub(crate) fn write_bind_value(writer: &mut TtcWriter, value: &BindValue, csfrm:
         // the read-back is driven by the server's IO-vector direction, not by
         // anything written here. Recurse with the resolved csfrm (which the
         // metadata derived from this same inner value).
-        BindValue::InOut { value, .. } => write_bind_value(writer, value, csfrm),
+        BindValue::InOut { value, .. } => write_bind_value(writer, value, csfrm, db_time_zone),
         BindValue::ObjectOutput { .. } => {
             // NULL object image (empty OUT bind): reference messages/base.pyx
             // 1462-1468.
@@ -1202,19 +1207,17 @@ pub(crate) fn write_bind_value(writer: &mut TtcWriter, value: &BindValue, csfrm:
             nanosecond,
             ora_type_num,
         } => {
-            let bytes = if matches!(*ora_type_num, ORA_TYPE_NUM_TIMESTAMP_TZ) {
-                encode_oracle_timestamp_tz(
-                    *year,
-                    *month,
-                    *day,
-                    *hour,
-                    *minute,
-                    *second,
-                    *nanosecond,
-                )?
-            } else {
-                encode_oracle_timestamp(*year, *month, *day, *hour, *minute, *second, *nanosecond)?
-            };
+            let bytes = encode_timestamp_bind(
+                *ora_type_num,
+                *year,
+                *month,
+                *day,
+                *hour,
+                *minute,
+                *second,
+                *nanosecond,
+                db_time_zone,
+            )?;
             writer.write_bytes_with_length(&bytes)
         }
         BindValue::TimestampTz {
@@ -1252,7 +1255,7 @@ pub(crate) fn write_bind_value(writer: &mut TtcWriter, value: &BindValue, csfrm:
             })?);
             for value in values {
                 match value {
-                    Some(value) => write_bind_value(writer, value, *array_csfrm)?,
+                    Some(value) => write_bind_value(writer, value, *array_csfrm, db_time_zone)?,
                     None => writer.write_u8(0),
                 }
             }
@@ -1301,7 +1304,7 @@ mod bind_tests {
 
     fn written_bytes(value: &BindValue, csfrm: u8) -> Vec<u8> {
         let mut writer = TtcWriter::new();
-        write_bind_value(&mut writer, value, csfrm).expect("write bind value");
+        write_bind_value(&mut writer, value, csfrm, DbTimeZone::UTC).expect("write bind value");
         writer.into_bytes()
     }
 

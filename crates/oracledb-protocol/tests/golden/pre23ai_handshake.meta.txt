@@ -27,7 +27,16 @@ files
   pre23ai_xe18_protocol_negotiation_response.hex
     classic TTC protocol-negotiation response (msg type 1 terminal)
   pre23ai_xe18_data_types_response.hex
-    classic TTC data-types response (msg type 2 terminal)
+    classic TTC data-types response (msg type 2 terminal), starting with the
+    database time zone. Captured again on 2026-12-22 because the request now
+    asks for that zone (Oracle's rust-oracledb commit 8657a2c): raw socket to
+    XE 18 (oraclemcp-xe18-rel, throwaway PDB OPTTZ18 with DBTIMEZONE -03:30),
+    sending the driver's own CONNECT, protocol-negotiation and data-types
+    payloads. The type table after the 11 time zone bytes is byte-identical to
+    the capture of 2026-07-04.
+  pre23ai_xe18_data_types_response_without_time_zone.hex
+    the capture of 2026-07-04 itself: the request did not ask for the time
+    zone, as for a server that does not announce that capability
   pre23ai_xe18_auth_phase_one_response.hex
     classic auth phase one (verifier data; PARAMETER msg then STATUS, no
     END_OF_RESPONSE message anywhere)

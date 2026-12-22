@@ -147,8 +147,10 @@ use oracledb_protocol::thin::{
     build_lob_create_temp_payload_with_seq, build_lob_free_temp_payload_with_seq,
     build_lob_read_payload_with_seq, build_lob_trim_payload_with_seq,
     build_lob_write_payload_with_seq, build_protocol_negotiation_payload,
-    classic_connect_response_is_complete, connect_data_fits_inline, parse_accept_payload,
-    parse_auth_response_with_limits, parse_define_fetch_response_borrowed_with_limits,
+    classic_connect_response_is_complete, connect_data_fits_inline,
+    data_types_response_without_time_zone_is_complete, parse_accept_payload,
+    parse_auth_response_with_limits, parse_data_types_response_without_time_zone,
+    parse_define_fetch_response_borrowed_with_limits,
     parse_define_fetch_response_with_context_and_limits,
     parse_fetch_response_with_context_and_limits, parse_lob_create_temp_response_with_limits,
     parse_lob_free_temp_response_with_limits, parse_lob_read_response_with_limits,
@@ -156,18 +158,19 @@ use oracledb_protocol::thin::{
     parse_plain_function_response_with_limits, parse_query_response_borrowed_with_limits,
     parse_query_response_with_binds_options_columns_and_limits,
     parse_tpc_txn_switch_response_with_limits, AuthResponse, BindValue, BorrowedFetchResult,
-    ClientCapabilities, ColumnMetadata, CursorValue, ExecuteOptions, LobReadResult, QueryResult,
-    QueryValueRef, SessionlessTxnState, TokenPop, TpcChangeStateResponse, TpcSwitchResponse,
-    TpcXid, TNS_DATA_FLAGS_BEGIN_PIPELINE, TNS_DATA_FLAGS_END_OF_REQUEST, TNS_FUNC_COMMIT,
-    TNS_FUNC_LOGOFF, TNS_FUNC_PING, TNS_FUNC_ROLLBACK, TNS_MSG_TYPE_END_OF_RESPONSE,
-    TNS_MSG_TYPE_FLUSH_OUT_BINDS, TNS_PACKET_FLAG_REDIRECT, TNS_PACKET_TYPE_ACCEPT,
-    TNS_PACKET_TYPE_CONNECT, TNS_PACKET_TYPE_DATA, TNS_PACKET_TYPE_REDIRECT,
-    TNS_PACKET_TYPE_REFUSE, TNS_PACKET_TYPE_RESEND, TNS_PIPELINE_MODE_ABORT_ON_ERROR,
-    TNS_PIPELINE_MODE_CONTINUE_ON_ERROR, TNS_TPC_TXN_ABORT, TNS_TPC_TXN_COMMIT, TNS_TPC_TXN_DETACH,
-    TNS_TPC_TXN_POST_DETACH, TNS_TPC_TXN_PREPARE, TNS_TPC_TXN_START, TNS_TPC_TXN_STATE_ABORTED,
-    TNS_TPC_TXN_STATE_COMMITTED, TNS_TPC_TXN_STATE_FORGOTTEN, TNS_TPC_TXN_STATE_PREPARE,
-    TNS_TPC_TXN_STATE_READ_ONLY, TNS_TPC_TXN_STATE_REQUIRES_COMMIT, TPC_TXN_FLAGS_NEW,
-    TPC_TXN_FLAGS_RESUME, TPC_TXN_FLAGS_SESSIONLESS,
+    ClientCapabilities, ColumnMetadata, CursorValue, DbTimeZone, ExecuteOptions, LobReadResult,
+    QueryResult, QueryValueRef, SessionlessTxnState, TokenPop, TpcChangeStateResponse,
+    TpcSwitchResponse, TpcXid, TNS_DATA_FLAGS_BEGIN_PIPELINE, TNS_DATA_FLAGS_END_OF_REQUEST,
+    TNS_FUNC_COMMIT, TNS_FUNC_LOGOFF, TNS_FUNC_PING, TNS_FUNC_ROLLBACK,
+    TNS_MSG_TYPE_END_OF_RESPONSE, TNS_MSG_TYPE_FLUSH_OUT_BINDS, TNS_PACKET_FLAG_REDIRECT,
+    TNS_PACKET_TYPE_ACCEPT, TNS_PACKET_TYPE_CONNECT, TNS_PACKET_TYPE_DATA,
+    TNS_PACKET_TYPE_REDIRECT, TNS_PACKET_TYPE_REFUSE, TNS_PACKET_TYPE_RESEND,
+    TNS_PIPELINE_MODE_ABORT_ON_ERROR, TNS_PIPELINE_MODE_CONTINUE_ON_ERROR, TNS_TPC_TXN_ABORT,
+    TNS_TPC_TXN_COMMIT, TNS_TPC_TXN_DETACH, TNS_TPC_TXN_POST_DETACH, TNS_TPC_TXN_PREPARE,
+    TNS_TPC_TXN_START, TNS_TPC_TXN_STATE_ABORTED, TNS_TPC_TXN_STATE_COMMITTED,
+    TNS_TPC_TXN_STATE_FORGOTTEN, TNS_TPC_TXN_STATE_PREPARE, TNS_TPC_TXN_STATE_READ_ONLY,
+    TNS_TPC_TXN_STATE_REQUIRES_COMMIT, TPC_TXN_FLAGS_NEW, TPC_TXN_FLAGS_RESUME,
+    TPC_TXN_FLAGS_SESSIONLESS,
 };
 use oracledb_protocol::thin::{
     build_notify_payload_with_seq, build_subscribe_payload_with_seq,
@@ -658,6 +661,54 @@ impl<T: WireTransport> ConnectionCore<T> {
         self.note_post_sync_result(map_inactivity_timeout(result))
     }
 
+    /// The first two round trips of the classic (pre-23ai) connect sequence:
+    /// protocol negotiation and data types (reference protocol.pyx
+    /// `_connect_phase_two`). Returns the negotiated capabilities.
+    ///
+    /// The database time zone is only asked for when the server announces that
+    /// it can send it. Another server would not expect the extra bytes.
+    async fn negotiate_classic(
+        &mut self,
+        cx: &Cx,
+        sdu: usize,
+        connect_phase: &AtomicU8,
+    ) -> Result<ClientCapabilities> {
+        let limits = self.protocol_limits;
+        let protocol_payload = build_protocol_negotiation_payload()?;
+        record_connect_phase(connect_phase, ConnectPhase::Negotiation);
+        trace_connect_step("send protocol negotiation (classic)");
+        self.send_data_packet(cx, &protocol_payload, sdu).await?;
+        trace_connect_step("read protocol negotiation");
+        let response = self.read_classic_data_response(cx).await?;
+        trace_connect_bytes("protocol negotiation response", &response);
+        let negotiated = parse_auth_response_with_limits(&response, limits)?;
+
+        let ask_db_time_zone = negotiated.announces_db_time_zone;
+        let data_types_payload = build_data_types_payload(ask_db_time_zone)?;
+        record_connect_phase(connect_phase, ConnectPhase::DataTypes);
+        trace_connect_step("send data types (classic)");
+        self.send_data_packet(cx, &data_types_payload, sdu).await?;
+        trace_connect_step("read data types");
+        let response = if ask_db_time_zone {
+            self.read_classic_data_response(cx).await?
+        } else {
+            self.read_data_response_probed(cx, true, |bytes| {
+                data_types_response_without_time_zone_is_complete(bytes, limits)
+            })
+            .await?
+        };
+        trace_connect_bytes("data types response", &response);
+        let data_types = if ask_db_time_zone {
+            parse_auth_response_with_limits(&response, limits)?
+        } else {
+            parse_data_types_response_without_time_zone(&response, limits)?
+        };
+        Ok(session_capabilities(
+            negotiated.capabilities,
+            data_types.db_time_zone,
+        ))
+    }
+
     /// Authenticates an OCI IAM/OAuth database token over the pre-23ai classic
     /// connect sequence. The token payload is deliberately never passed to the
     /// packet trace helper.
@@ -672,24 +723,7 @@ impl<T: WireTransport> ConnectionCore<T> {
         // Mirror the password path's classic negotiation, then send the
         // self-contained token phase-two payload (there is no password
         // challenge/response).
-        let protocol_payload = build_protocol_negotiation_payload()?;
-        record_connect_phase(connect_phase, ConnectPhase::Negotiation);
-        trace_connect_step("send protocol negotiation (classic token)");
-        self.send_data_packet(cx, &protocol_payload, sdu).await?;
-        trace_connect_step("read protocol negotiation");
-        let response = self.read_classic_data_response(cx).await?;
-        trace_connect_bytes("protocol negotiation response", &response);
-        let negotiated = parse_auth_response_with_limits(&response, protocol_limits)?;
-
-        let data_types_payload = build_data_types_payload()?;
-        record_connect_phase(connect_phase, ConnectPhase::DataTypes);
-        trace_connect_step("send data types (classic token)");
-        self.send_data_packet(cx, &data_types_payload, sdu).await?;
-        trace_connect_step("read data types");
-        let response = self.read_classic_data_response(cx).await?;
-        trace_connect_bytes("data types response", &response);
-        parse_auth_response_with_limits(&response, protocol_limits)?;
-
+        let capabilities = self.negotiate_classic(cx, sdu, connect_phase).await?;
         let auth_payload = build_auth_phase_two_token_payload_with_pop_and_proxy(
             token_auth.user,
             token_auth.token,
@@ -707,10 +741,6 @@ impl<T: WireTransport> ConnectionCore<T> {
         let response = self.read_classic_data_response(cx).await?;
         trace_connect_bytes("AUTH token response", &response);
         let auth = parse_auth_response_with_limits(&response, protocol_limits)?;
-        let capabilities = negotiated
-            .capabilities
-            .or(auth.capabilities)
-            .unwrap_or_default();
         Ok((auth, capabilities))
     }
 
@@ -1182,7 +1212,11 @@ pub fn decode_object(
         for _ in 0..num_elements {
             let decoded = match reader.read_value_bytes()? {
                 None => None,
-                Some(bytes) => Some(decode_object_scalar(&elem.type_name, bytes)?),
+                Some(bytes) => Some(decode_object_scalar(
+                    &elem.type_name,
+                    bytes,
+                    value.db_time_zone,
+                )?),
             };
             elements.push(decoded);
         }
@@ -1204,7 +1238,11 @@ pub fn decode_object(
         }
         let decoded = match reader.read_value_bytes()? {
             None => None,
-            Some(bytes) => Some(decode_object_scalar(&attr.type_name, bytes)?),
+            Some(bytes) => Some(decode_object_scalar(
+                &attr.type_name,
+                bytes,
+                value.db_time_zone,
+            )?),
         };
         attributes.push((attr.name.clone(), decoded));
     }
@@ -1223,11 +1261,16 @@ pub fn decode_object(
 fn decode_object_scalar(
     type_name: &str,
     bytes: Vec<u8>,
+    db_time_zone: DbTimeZone,
 ) -> Result<oracledb_protocol::thin::QueryValue> {
     use oracledb_protocol::thin::{
-        decode_datetime_value, decode_dbobject_text, decode_number_value, QueryValue,
+        decode_datetime_value, decode_dbobject_text, decode_number_value,
+        decode_timestamp_ltz_value, QueryValue,
     };
-    let v = if type_name.starts_with("TIMESTAMP") {
+    // The data dictionary spells it "TIMESTAMP WITH LOCAL TZ".
+    let v = if type_name.starts_with("TIMESTAMP") && type_name.contains("LOCAL") {
+        decode_timestamp_ltz_value(&bytes, db_time_zone)?
+    } else if type_name.starts_with("TIMESTAMP") {
         decode_datetime_value(&bytes)?
     } else {
         match type_name {
@@ -2839,6 +2882,11 @@ pub struct Connection {
     /// upstream 16a57f1cbd58). `None` when the server did not send the key.
     db_unique_name: Option<String>,
     capabilities: ClientCapabilities,
+    /// Database ID of the container the known time zone belongs to, and that
+    /// zone: the container opened by the login or by a later direct switch.
+    /// [`Connection::note_container`] compares later reports with it.
+    home_db_id: Option<u32>,
+    home_db_time_zone: DbTimeZone,
     ttc_seq_num: u8,
     sdu: usize,
     /// Negotiated TTC protocol version from the server's ACCEPT
@@ -3690,7 +3738,8 @@ impl Connection {
                         let response = core.read_data_response(cx).await?;
                         trace_connect_bytes("AUTH token response", &response);
                         let auth = parse_auth_response_with_limits(&response, protocol_limits)?;
-                        let capabilities = auth.capabilities.unwrap_or_default();
+                        let capabilities =
+                            session_capabilities(auth.capabilities, auth.db_time_zone);
                         (auth, capabilities)
                     } else {
                         core.authenticate_classic_token(
@@ -3719,35 +3768,16 @@ impl Connection {
                     // bundle: run the classic handshake instead — protocol
                     // negotiation and data types as their own round trips
                     // (reference protocol.pyx `_connect_phase_two`), then the same
-                    // two-phase password auth. The standalone payloads are exact
+                    // two-phase password auth. The standalone payloads are
                     // slices of the fast-auth bundle, so both paths negotiate
-                    // byte-identically.
+                    // the same.
                     let negotiated_capabilities = if accept_info.supports_fast_auth {
                         // The fast-auth packet carries both password auth steps in
                         // one bundle; a refusal from the server belongs to phase 2.
                         record_connect_phase(&connect_phase, ConnectPhase::AuthPhaseTwo);
                         None
                     } else {
-                        record_connect_phase(&connect_phase, ConnectPhase::Negotiation);
-                        let protocol_payload = build_protocol_negotiation_payload()?;
-                        trace_connect_step("send protocol negotiation (classic)");
-                        core.send_data_packet(cx, &protocol_payload, sdu).await?;
-                        trace_connect_step("read protocol negotiation");
-                        let response = core.read_classic_data_response(cx).await?;
-                        trace_connect_bytes("protocol negotiation response", &response);
-                        let negotiated =
-                            parse_auth_response_with_limits(&response, protocol_limits)?;
-
-                        let data_types_payload = build_data_types_payload()?;
-                        record_connect_phase(&connect_phase, ConnectPhase::DataTypes);
-                        trace_connect_step("send data types (classic)");
-                        core.send_data_packet(cx, &data_types_payload, sdu).await?;
-                        trace_connect_step("read data types");
-                        let response = core.read_classic_data_response(cx).await?;
-                        trace_connect_bytes("data types response", &response);
-                        parse_auth_response_with_limits(&response, protocol_limits)?;
-
-                        Some(negotiated.capabilities.unwrap_or_default())
+                        Some(core.negotiate_classic(cx, sdu, &connect_phase).await?)
                     };
                     let auth_one = if accept_info.supports_fast_auth {
                         build_fast_auth_phase_one_payload(
@@ -3781,9 +3811,9 @@ impl Connection {
                     trace_connect_bytes("AUTH phase one response", &auth_one_response);
                     let auth_one =
                         parse_auth_response_with_limits(&auth_one_response, protocol_limits)?;
-                    let capabilities = negotiated_capabilities
-                        .or(auth_one.capabilities)
-                        .unwrap_or_default();
+                    let capabilities = negotiated_capabilities.unwrap_or_else(|| {
+                        session_capabilities(auth_one.capabilities, auth_one.db_time_zone)
+                    });
                     let verifier_type = auth_one
                         .verifier_type
                         .ok_or(Error::MissingSessionField("AUTH_VFR_DATA verifier type"))?;
@@ -3868,6 +3898,8 @@ impl Connection {
                     server_version_tuple,
                     db_unique_name,
                     capabilities,
+                    home_db_id: parse_db_id(&auth_two.session_data),
+                    home_db_time_zone: capabilities.db_time_zone,
                     ttc_seq_num,
                     sdu,
                     protocol_version: accept_info.protocol_version,
@@ -3997,6 +4029,35 @@ impl Connection {
         self.supports_fast_auth
     }
 
+    /// Time zone of the database (`DBTIMEZONE`), as the server reported it when
+    /// this session was opened. The driver uses it to convert `TIMESTAMP WITH
+    /// LOCAL TIME ZONE` values from and to UTC.
+    ///
+    /// After a direct `ALTER SESSION SET CONTAINER` the driver asks for the new
+    /// container's time zone, with one more round trip. Between two different
+    /// fixed offsets the server refuses the statement (ORA-24964) and the
+    /// session stays where it was. Run from PL/SQL, from a function in a query
+    /// or in a pipeline, the statement can move the session without the driver
+    /// learning the new time zone, even if the server reports an error. This
+    /// then returns
+    /// [`DbTimeZone::OtherContainer`], and such values are refused: open a new
+    /// connection to that container.
+    pub fn db_time_zone(&self) -> DbTimeZone {
+        self.capabilities.db_time_zone
+    }
+
+    /// Capabilities for finding the end of a response that contains row data.
+    /// The probe runs before the whole response has arrived, so an error about
+    /// a value must not come from it: that would leave the rest of the response
+    /// unread and cost the caller the session. `TIMESTAMP WITH LOCAL TIME ZONE`
+    /// values are therefore converted only in the real parse that follows.
+    fn framing_capabilities(&self) -> ClientCapabilities {
+        ClientCapabilities {
+            db_time_zone: DbTimeZone::UTC,
+            ..self.capabilities
+        }
+    }
+
     pub fn cancel_handle(&self) -> Result<CancelHandle> {
         Ok(CancelHandle {
             write: self.core.write_handle(),
@@ -4024,6 +4085,11 @@ impl Connection {
                 // trailer is the only handle available to retire that cursor.
                 if let oracledb_protocol::ProtocolError::ServerErrorInfo(details) = &err {
                     self.close_cursor(details.cursor_id);
+                    self.note_container(details.container_db_id);
+                    if details.code == ORA_SET_CONTAINER_FAILED && details.container_db_id.is_none()
+                    {
+                        self.capabilities.db_time_zone = DbTimeZone::OtherContainer;
+                    }
                 }
                 if protocol_error_is_session_dead(&err) {
                     self.dead = true;
@@ -4032,6 +4098,130 @@ impl Connection {
                 Err(Error::Protocol(err))
             }
         }
+    }
+
+    /// Take over the container the server says the session is in, `None` when
+    /// it said nothing. Returns whether the database time zone changed.
+    fn note_container(&mut self, db_id: Option<u32>) -> bool {
+        let Some(db_id) = db_id else {
+            return false;
+        };
+        let db_time_zone = if self.home_db_id == Some(db_id) {
+            self.home_db_time_zone
+        } else {
+            DbTimeZone::OtherContainer
+        };
+        let changed = self.capabilities.db_time_zone != db_time_zone;
+        self.capabilities.db_time_zone = db_time_zone;
+        changed
+    }
+
+    /// Parse a complete response that can contain rows. A function in a query
+    /// can change the container too, on any page and without an error. Its
+    /// values are then read again in the new state, which refuses them.
+    fn parse_rows<T>(
+        &mut self,
+        parse: impl Fn(ClientCapabilities) -> oracledb_protocol::Result<T>,
+        container_db_id: impl Fn(&T) -> Option<u32>,
+    ) -> oracledb_protocol::Result<T> {
+        let parsed = parse(self.capabilities)?;
+        if self.note_container(container_db_id(&parsed)) {
+            return parse(self.capabilities);
+        }
+        Ok(parsed)
+    }
+
+    /// Parse the complete response to an execute.
+    ///
+    /// The driver refuses a `TIMESTAMP WITH LOCAL TIME ZONE` value it cannot
+    /// convert, but by then the server has run the statement. What else the
+    /// response says must not be lost with the value: a transaction can be
+    /// open, and nobody but the driver knows the cursors to close.
+    fn note_execute_response(
+        &mut self,
+        bind_rows: &[Vec<BindValue>],
+        parse: impl Fn(ClientCapabilities) -> oracledb_protocol::Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        let parsed = self.parse_rows(&parse, |result| result.container_db_id);
+        if parsed.as_ref().is_err_and(is_db_time_zone_error) {
+            if let Ok(refused) = parse(self.framing_capabilities()) {
+                self.note_container(refused.container_db_id);
+                self.apply_sessionless_state(refused.sessionless_txn_state);
+                if let Some(txn_in_progress) = refused.txn_in_progress {
+                    self.txn_in_progress = txn_in_progress;
+                }
+                self.close_cursor(refused.cursor_id);
+                // Cursors in result rows close with their parent, these do not.
+                // One the caller passed in stays the caller's.
+                let passed_in = |cursor_id| {
+                    bind_rows
+                        .iter()
+                        .flatten()
+                        .any(|value| bound_cursor_id(value) == Some(cursor_id))
+                };
+                let out_values = refused
+                    .out_values
+                    .into_iter()
+                    .filter_map(|(_, value)| value);
+                let implicit = refused.implicit_resultsets.into_iter().flatten();
+                for value in out_values.chain(implicit) {
+                    if let oracledb_protocol::thin::QueryValue::Cursor(cursor) = value {
+                        if !passed_in(cursor.cursor_id) {
+                            self.close_cursor(cursor.cursor_id);
+                        }
+                    }
+                }
+            }
+        }
+        self.note_parse(parsed)
+    }
+
+    /// Ask for the time zone of the container a direct `ALTER SESSION SET
+    /// CONTAINER` has just opened. The server only refuses such a switch between
+    /// two different fixed offsets. It accepts one to or from a named region,
+    /// and its answer does not contain the new time zone.
+    ///
+    /// If the server refuses the query, the time zone stays unknown.
+    async fn ask_db_time_zone(&mut self, cx: &Cx, db_id: u32) -> Result<()> {
+        let options = ExecuteOptions::default();
+        let payload =
+            self.build_execute_request("select dbtimezone from sys.dual", 2, &[], options)?;
+        trace_query_bytes("DBTIMEZONE query payload", &payload);
+        self.core.send_data_packet(cx, &payload, self.sdu).await?;
+        let limits = self.protocol_limits;
+        let parse = |bytes: &[u8], capabilities| {
+            parse_query_response_with_binds_options_columns_and_limits(
+                bytes,
+                capabilities,
+                &[],
+                options,
+                &[],
+                limits,
+            )
+        };
+        let capabilities = self.framing_capabilities();
+        let classic = !self.supports_end_of_response;
+        let response = self
+            .read_flushing_out_binds_cancellable(cx, classic, |bytes| {
+                response_complete(parse(bytes, capabilities))
+            })
+            .await?;
+        trace_query_bytes("DBTIMEZONE query response", &response);
+        let result =
+            match self.note_execute_response(&[], |capabilities| parse(&response, capabilities)) {
+                Ok(result) => result,
+                Err(err) if err.ora_code().is_some() && !self.is_dead() => return Ok(()),
+                Err(err) => return Err(err),
+            };
+        self.close_cursor(result.cursor_id);
+        if let Some(oracledb_protocol::thin::QueryValue::Text(text)) = result.cell(0, 0) {
+            if let Some(db_time_zone) = DbTimeZone::from_dbtimezone(text) {
+                self.home_db_id = Some(db_id);
+                self.home_db_time_zone = db_time_zone;
+                self.capabilities.db_time_zone = db_time_zone;
+            }
+        }
+        Ok(())
     }
 
     /// Round-trip a lightweight PING to verify the session is alive.
@@ -4865,32 +5055,28 @@ impl Connection {
         }
     }
 
-    /// Take the pending sessionless piggyback bytes (if any) to prepend to the
+    /// Build the pending sessionless piggyback bytes (if any) to prepend to the
     /// next execute payload, mirroring the close-cursors piggyback flow. The
-    /// piggyback's sequence number is consumed from the connection counter so
-    /// it precedes the execute's own sequence number.
-    fn take_sessionless_piggyback(&mut self) -> Option<Vec<u8>> {
-        let data = self.sessionless_data.as_mut()?;
+    /// piggyback's sequence number is consumed from `ttc_seq_num` so it precedes
+    /// the execute's own sequence number. It stays pending until
+    /// [`Self::commit_built_request`].
+    fn sessionless_piggyback(&self, ttc_seq_num: &mut u8) -> Option<Vec<u8>> {
+        let data = self.sessionless_data.as_ref()?;
         if !data.piggyback_pending {
             return None;
         }
-        data.piggyback_pending = false;
         let xid = if data.operation & TNS_TPC_TXN_START != 0 {
-            Some(data.transaction_id.clone())
+            Some(data.transaction_id.as_slice())
         } else {
             None
         };
-        let flags = data.flags | TPC_TXN_FLAGS_SESSIONLESS;
-        let operation = data.operation;
-        let timeout = data.timeout;
-        let seq_num = next_ttc_sequence(&mut self.ttc_seq_num);
         Some(build_sessionless_piggyback(
-            seq_num,
+            next_ttc_sequence(ttc_seq_num),
             0,
-            operation,
-            flags,
-            timeout,
-            xid.as_deref(),
+            data.operation,
+            data.flags | TPC_TXN_FLAGS_SESSIONLESS,
+            data.timeout,
+            xid,
         ))
     }
 
@@ -5464,12 +5650,17 @@ impl Connection {
             // If a prior cancellable round trip was dropped mid-read, break + drain
             // the stranded call before issuing this execute (Scope cancel-on-drop).
             self.ensure_clean_before_request().await?;
-            let mut exec_options =
-                exec_options.with_max_string_size(self.capabilities.max_string_size);
+            let mut exec_options = exec_options
+                .with_max_string_size(self.capabilities.max_string_size)
+                .with_db_time_zone(self.capabilities.db_time_zone);
             // a `suspend_on_success` execute folds a post-detach into the pending
             // sessionless piggyback; validate (DPY-3034/3036) before any wire work
             // (reference execute.pyx `_handle_sessionless_suspend`)
+            // A failed build must not leave the suspend behind for the next
+            // statement.
+            let mut sessionless_before_suspend = None;
             if exec_options.suspend_on_success() {
+                sessionless_before_suspend = Some(self.sessionless_data.clone());
                 self.prepare_sessionless_suspend_on_success()?;
             }
             let use_cache = exec_options.cache_statement() && !exec_options.parse_only();
@@ -5479,6 +5670,8 @@ impl Connection {
             // returnable: returning it would evict the still-live original from the
             // cache and reset its fetch position (ORA-01002).
             let mut is_copy = false;
+            // Open cursor this execute took out of the statement cache.
+            let mut taken_cursor_id = 0;
             // Bind TYPE shape of this execute: a cached cursor is only reused when
             // the shape it was parsed/bound with is still compatible, otherwise it
             // is dropped and this execute re-parses with the new bind metadata
@@ -5497,6 +5690,7 @@ impl Connection {
                     // reference pops the statement from the cache even when
                     // cache_statement=False, reusing its open cursor once
                     exec_options = exec_options.with_cursor_id(cursor_id);
+                    taken_cursor_id = cursor_id;
                 }
             }
             // Re-executing an open cursor whose columns require a client-side define
@@ -5514,53 +5708,17 @@ impl Connection {
                     }
                 }
             }
-            let piggyback = self.take_close_cursors_piggyback();
-            if piggyback.is_none() {
-                let has_ref_cursor_output = bind_rows.iter().any(|row| {
-                    row.iter().any(|value| {
-                        matches!(
-                            value,
-                            BindValue::Output {
-                                ora_type_num: oracledb_protocol::thin::ORA_TYPE_NUM_CURSOR,
-                                ..
-                            }
-                        )
-                    })
-                });
-                if has_ref_cursor_output {
-                    // python-oracledb reserves this sequence slot for a
-                    // close-cursor piggyback.
-                    let _ = next_ttc_sequence(&mut self.ttc_seq_num);
-                }
-            }
-            // a deferred begin/resume or a folded-in suspend-on-success rides as a
-            // sessionless piggyback prepended to this execute (reference
-            // messages/base.pyx `_write_sessionless_piggyback`); its sequence number
-            // is consumed before the execute's, after the close-cursors piggyback's.
-            self.protocol_limits.check_batch_rows(bind_rows.len())?;
-            if let Some(first_row) = bind_rows.first() {
-                self.protocol_limits.check_binds(first_row.len())?;
-            }
-            let sessionless_piggyback = self.take_sessionless_piggyback();
-            let seq_num = next_ttc_sequence(&mut self.ttc_seq_num);
-            let mut payload = build_execute_payload_with_bind_rows_and_options_with_seq(
-                sql,
-                prefetch_rows,
-                seq_num,
-                statement_is_query(sql),
-                bind_rows,
-                exec_options,
-                self.capabilities.ttc_field_version,
-            )?;
-            if let Some(piggyback_bytes) = sessionless_piggyback {
-                let mut combined = piggyback_bytes;
-                combined.extend_from_slice(&payload);
-                payload = combined;
-            }
-            if let Some(mut piggyback_bytes) = piggyback {
-                piggyback_bytes.extend_from_slice(&payload);
-                payload = piggyback_bytes;
-            }
+            let payload =
+                match self.build_execute_request(sql, prefetch_rows, bind_rows, exec_options) {
+                    Ok(payload) => payload,
+                    Err(err) => {
+                        if let Some(sessionless_data) = sessionless_before_suspend {
+                            self.sessionless_data = sessionless_data;
+                        }
+                        self.close_cursor(taken_cursor_id);
+                        return Err(err);
+                    }
+                };
             trace_query_bytes("EXECUTE query payload", &payload);
             self.core.send_data_packet(cx, &payload, self.sdu).await?;
             let known_columns = if exec_options.cursor_id() != 0 {
@@ -5574,32 +5732,29 @@ impl Connection {
             // Read under a cancel-on-drop guard: a dropped execute future arms the
             // next operation's break + drain. The classic probe is the same parse
             // this site runs below, with its result discarded.
-            let capabilities = self.capabilities;
+            let capabilities = self.framing_capabilities();
             let limits = self.protocol_limits;
             let first_bind_row = bind_rows.first().map(Vec::as_slice).unwrap_or(&[]);
             let classic = !self.supports_end_of_response;
+            let parse = |bytes: &[u8], capabilities| {
+                parse_query_response_with_binds_options_columns_and_limits(
+                    bytes,
+                    capabilities,
+                    first_bind_row,
+                    exec_options,
+                    &known_columns,
+                    limits,
+                )
+            };
             let response = self
                 .read_flushing_out_binds_cancellable(cx, classic, |bytes| {
-                    response_complete(parse_query_response_with_binds_options_columns_and_limits(
-                        bytes,
-                        capabilities,
-                        first_bind_row,
-                        exec_options,
-                        &known_columns,
-                        limits,
-                    ))
+                    response_complete(parse(bytes, capabilities))
                 })
                 .await?;
             trace_query_bytes("EXECUTE query response", &response);
-            let parsed = parse_query_response_with_binds_options_columns_and_limits(
-                &response,
-                self.capabilities,
-                bind_rows.first().map(Vec::as_slice).unwrap_or(&[]),
-                exec_options,
-                &known_columns,
-                self.protocol_limits,
-            );
-            match self.note_parse(parsed) {
+            match self
+                .note_execute_response(bind_rows, |capabilities| parse(&response, capabilities))
+            {
                 Ok(result) => {
                     if result.cursor_id != 0
                         && !result.rows.is_empty()
@@ -5647,6 +5802,13 @@ impl Connection {
                     // closed one (ORA-01001). Test 1315 / 5815.
                     self.invalidate_bound_ref_cursors(bind_rows);
                     self.remember_cursor_columns(&result);
+                    if let Some(db_id) = result.container_db_id {
+                        if self.capabilities.db_time_zone == DbTimeZone::OtherContainer
+                            && statement_sets_container(sql)
+                        {
+                            self.ask_db_time_zone(cx, db_id).await?;
+                        }
+                    }
                     obs_record!(_span, db.rows_fetched = result.rows.len() as u64);
                     if exec_options.parse_only() {
                         return Ok(result);
@@ -5656,9 +5818,14 @@ impl Connection {
                 }
                 Err(err) => {
                     // drop the cached cursor so the next execute re-parses
-                    // (reference base.pyx:1186-1189 clear_cursor on errors)
-                    if use_cache {
+                    // (reference base.pyx:1186-1189 clear_cursor on errors); a
+                    // copy leaves the cached original to its live owner
+                    if use_cache && !is_copy {
                         self.statement_cache_invalidate(sql, exec_options.cursor_id());
+                    }
+                    self.close_cursor(taken_cursor_id);
+                    if matches!(&err, Error::Protocol(err) if is_db_time_zone_error(err)) {
+                        self.invalidate_bound_ref_cursors(bind_rows);
                     }
                     Err(err)
                 }
@@ -5975,7 +6142,7 @@ impl Connection {
             // mid-read, the next operation will break + drain the stranded call.
             // The classic probe is the same parse this site runs below, with its
             // result discarded.
-            let capabilities = self.capabilities;
+            let capabilities = self.framing_capabilities();
             let limits = self.protocol_limits;
             let classic = !self.supports_end_of_response;
             let profile = fetch_profile::enabled();
@@ -6006,23 +6173,28 @@ impl Connection {
             }
             trace_query_bytes("FETCH response", &response);
             let decode_start = profile.then(time::wall_now);
-            let parsed = if lob_prefetch {
-                parse_define_fetch_response_with_context_and_limits(
-                    &response,
-                    self.capabilities,
-                    &columns,
-                    previous_row,
-                    self.protocol_limits,
-                )
-            } else {
-                parse_fetch_response_with_context_and_limits(
-                    &response,
-                    self.capabilities,
-                    &columns,
-                    previous_row,
-                    self.protocol_limits,
-                )
-            };
+            let parsed = self.parse_rows(
+                |capabilities| {
+                    if lob_prefetch {
+                        parse_define_fetch_response_with_context_and_limits(
+                            &response,
+                            capabilities,
+                            &columns,
+                            previous_row,
+                            limits,
+                        )
+                    } else {
+                        parse_fetch_response_with_context_and_limits(
+                            &response,
+                            capabilities,
+                            &columns,
+                            previous_row,
+                            limits,
+                        )
+                    }
+                },
+                |result| result.container_db_id,
+            );
             if let Some(start) = decode_start {
                 fetch_profile::add_decode(time::wall_now().duration_since(start));
             }
@@ -6082,7 +6254,7 @@ impl Connection {
         // The classic probe runs the same borrowed parsers this site uses
         // below; the borrowed result is dropped inside the closure, so no
         // borrow of the probe bytes escapes.
-        let capabilities = self.capabilities;
+        let capabilities = self.framing_capabilities();
         let limits = self.protocol_limits;
         let classic = !self.supports_end_of_response;
         let profile = fetch_profile::enabled();
@@ -6113,23 +6285,28 @@ impl Connection {
         }
         trace_query_bytes("FETCH response", &response);
         let decode_start = profile.then(time::wall_now);
-        let parsed = if lob_prefetch {
-            parse_define_fetch_response_borrowed_with_limits(
-                &response,
-                self.capabilities,
-                &columns,
-                previous_row,
-                self.protocol_limits,
-            )
-        } else {
-            parse_query_response_borrowed_with_limits(
-                &response,
-                self.capabilities,
-                &columns,
-                previous_row,
-                self.protocol_limits,
-            )
-        };
+        let parsed = self.parse_rows(
+            |capabilities| {
+                if lob_prefetch {
+                    parse_define_fetch_response_borrowed_with_limits(
+                        &response,
+                        capabilities,
+                        &columns,
+                        previous_row,
+                        limits,
+                    )
+                } else {
+                    parse_query_response_borrowed_with_limits(
+                        &response,
+                        capabilities,
+                        &columns,
+                        previous_row,
+                        limits,
+                    )
+                }
+            },
+            |result| result.container_db_id,
+        );
         if let Some(start) = decode_start {
             fetch_profile::add_decode(time::wall_now().duration_since(start));
         }
@@ -6244,7 +6421,7 @@ impl Connection {
         let lob_prefetch = self.lob_prefetch_cursors.contains(&cursor_id);
         // The classic probe runs the same borrowed parsers this site uses
         // below; the borrowed result is dropped inside the closure.
-        let capabilities = self.capabilities;
+        let capabilities = self.framing_capabilities();
         let limits = self.protocol_limits;
         let classic = !self.supports_end_of_response;
         let profile = fetch_profile::enabled();
@@ -6275,23 +6452,28 @@ impl Connection {
         }
         trace_query_bytes("FETCH response (prefetch)", &response);
         let decode_start = profile.then(time::wall_now);
-        let parsed = if lob_prefetch {
-            parse_define_fetch_response_borrowed_with_limits(
-                &response,
-                self.capabilities,
-                &columns,
-                previous_row,
-                self.protocol_limits,
-            )
-        } else {
-            parse_query_response_borrowed_with_limits(
-                &response,
-                self.capabilities,
-                &columns,
-                previous_row,
-                self.protocol_limits,
-            )
-        };
+        let parsed = self.parse_rows(
+            |capabilities| {
+                if lob_prefetch {
+                    parse_define_fetch_response_borrowed_with_limits(
+                        &response,
+                        capabilities,
+                        &columns,
+                        previous_row,
+                        limits,
+                    )
+                } else {
+                    parse_query_response_borrowed_with_limits(
+                        &response,
+                        capabilities,
+                        &columns,
+                        previous_row,
+                        limits,
+                    )
+                }
+            },
+            |result| result.container_db_id,
+        );
         if let Some(start) = decode_start {
             fetch_profile::add_decode(time::wall_now().duration_since(start));
         }
@@ -6513,7 +6695,7 @@ impl Connection {
         )?;
         trace_query_bytes("DEFINE FETCH payload", &payload);
         self.core.send_data_packet(cx, &payload, self.sdu).await?;
-        let capabilities = self.capabilities;
+        let capabilities = self.framing_capabilities();
         let limits = self.protocol_limits;
         let response = self
             .read_response_cancellable(cx, !self.supports_end_of_response, |bytes| {
@@ -6527,14 +6709,19 @@ impl Connection {
             })
             .await?;
         trace_query_bytes("DEFINE FETCH response", &response);
-        let result = parse_define_fetch_response_with_context_and_limits(
-            &response,
-            self.capabilities,
-            define_columns,
-            previous_row,
-            self.protocol_limits,
-        )
-        .map_err(Error::from)?;
+        let parsed = self.parse_rows(
+            |capabilities| {
+                parse_define_fetch_response_with_context_and_limits(
+                    &response,
+                    capabilities,
+                    define_columns,
+                    previous_row,
+                    limits,
+                )
+            },
+            |result| result.container_db_id,
+        );
+        let result = self.note_parse(parsed)?;
         if columns_have_lob_prefetch_fields(define_columns) {
             self.lob_prefetch_cursors.insert(cursor_id);
             if result.cursor_id != 0 {
@@ -6735,8 +6922,9 @@ impl Connection {
             .with_fetch_orientation(fetch_orientation)
             .with_fetch_pos(fetch_pos)
             .with_cache_statement(false);
-        let piggyback = self.take_close_cursors_piggyback();
-        let seq_num = next_ttc_sequence(&mut self.ttc_seq_num);
+        let mut ttc_seq_num = self.ttc_seq_num;
+        let piggyback = self.close_cursors_piggyback(&mut ttc_seq_num);
+        let seq_num = next_ttc_sequence(&mut ttc_seq_num);
         let mut payload = build_execute_payload_with_bind_rows_and_options_with_seq(
             sql,
             arraysize,
@@ -6750,6 +6938,7 @@ impl Connection {
             piggyback_bytes.extend_from_slice(&payload);
             payload = piggyback_bytes;
         }
+        self.commit_built_request(ttc_seq_num, false);
         trace_query_bytes("SCROLL payload", &payload);
         self.core.send_data_packet(cx, &payload, self.sdu).await?;
         let known_columns = self
@@ -6759,7 +6948,7 @@ impl Connection {
             .unwrap_or_default();
         // The classic probe is the same parse this site runs below, with its
         // result discarded (a scroll is an execute-shaped round trip).
-        let capabilities = self.capabilities;
+        let capabilities = self.framing_capabilities();
         let limits = self.protocol_limits;
         let response = self
             .read_flushing_out_binds_cancellable(cx, !self.supports_end_of_response, |bytes| {
@@ -6774,13 +6963,18 @@ impl Connection {
             })
             .await?;
         trace_query_bytes("SCROLL response", &response);
-        let parsed = parse_query_response_with_binds_options_columns_and_limits(
-            &response,
-            self.capabilities,
-            &[],
-            exec_options,
-            &known_columns,
-            self.protocol_limits,
+        let parsed = self.parse_rows(
+            |capabilities| {
+                parse_query_response_with_binds_options_columns_and_limits(
+                    &response,
+                    capabilities,
+                    &[],
+                    exec_options,
+                    &known_columns,
+                    limits,
+                )
+            },
+            |result| result.container_db_id,
         );
         let result = self.note_parse(parsed)?;
         self.remember_cursor_columns(&result);
@@ -7661,6 +7855,7 @@ impl Connection {
                 &prepare.column_metadata,
                 &rows[start..end],
                 row_num,
+                self.capabilities.db_time_zone,
             )?;
             row_num += (end - start) as u64;
             self.direct_path_load_stream(cx, prepare.cursor_id, &stream)
@@ -8138,18 +8333,87 @@ impl Connection {
     }
 
     /// Builds the close-cursors piggyback bytes for any queued cursor ids;
-    /// the piggyback consumes its own TTC sequence number.
-    fn take_close_cursors_piggyback(&mut self) -> Option<Vec<u8>> {
+    /// the piggyback consumes its own TTC sequence number from `ttc_seq_num`.
+    /// The ids stay queued until [`Self::commit_built_request`].
+    fn close_cursors_piggyback(&self, ttc_seq_num: &mut u8) -> Option<Vec<u8>> {
         if self.cursors_to_close.is_empty() {
             return None;
         }
-        let cursor_ids = std::mem::take(&mut self.cursors_to_close);
-        let seq_num = next_ttc_sequence(&mut self.ttc_seq_num);
         Some(oracledb_protocol::thin::build_close_cursors_piggyback(
-            &cursor_ids,
-            seq_num,
+            &self.cursors_to_close,
+            next_ttc_sequence(ttc_seq_num),
             self.capabilities.ttc_field_version,
         ))
+    }
+
+    /// Marks the piggybacks as sent and takes over the sequence number, once
+    /// the whole request is built. A request can fail before that, for example
+    /// at a bind value; then nothing goes out and the next request must still
+    /// carry them.
+    fn commit_built_request(&mut self, ttc_seq_num: u8, with_sessionless: bool) {
+        self.ttc_seq_num = ttc_seq_num;
+        self.cursors_to_close.clear();
+        if with_sessionless {
+            if let Some(data) = self.sessionless_data.as_mut() {
+                data.piggyback_pending = false;
+            }
+        }
+    }
+
+    /// Builds an execute request with the piggybacks in front of it. If this
+    /// fails, the connection is unchanged.
+    fn build_execute_request(
+        &mut self,
+        sql: &str,
+        prefetch_rows: u32,
+        bind_rows: &[Vec<BindValue>],
+        exec_options: ExecuteOptions,
+    ) -> Result<Vec<u8>> {
+        self.protocol_limits.check_batch_rows(bind_rows.len())?;
+        if let Some(first_row) = bind_rows.first() {
+            self.protocol_limits.check_binds(first_row.len())?;
+        }
+        let mut ttc_seq_num = self.ttc_seq_num;
+        let mut request = Vec::new();
+        if let Some(piggyback) = self.close_cursors_piggyback(&mut ttc_seq_num) {
+            request.extend_from_slice(&piggyback);
+        } else {
+            let has_ref_cursor_output = bind_rows.iter().any(|row| {
+                row.iter().any(|value| {
+                    matches!(
+                        value,
+                        BindValue::Output {
+                            ora_type_num: oracledb_protocol::thin::ORA_TYPE_NUM_CURSOR,
+                            ..
+                        }
+                    )
+                })
+            });
+            if has_ref_cursor_output {
+                // python-oracledb reserves this sequence slot for a
+                // close-cursor piggyback.
+                let _ = next_ttc_sequence(&mut ttc_seq_num);
+            }
+        }
+        // a deferred begin/resume or a folded-in suspend-on-success rides as a
+        // sessionless piggyback prepended to this execute (reference
+        // messages/base.pyx `_write_sessionless_piggyback`); its sequence number
+        // is consumed before the execute's, after the close-cursors piggyback's.
+        if let Some(piggyback) = self.sessionless_piggyback(&mut ttc_seq_num) {
+            request.extend_from_slice(&piggyback);
+        }
+        let seq_num = next_ttc_sequence(&mut ttc_seq_num);
+        request.extend_from_slice(&build_execute_payload_with_bind_rows_and_options_with_seq(
+            sql,
+            prefetch_rows,
+            seq_num,
+            statement_is_query(sql),
+            bind_rows,
+            exec_options,
+            self.capabilities.ttc_field_version,
+        )?);
+        self.commit_built_request(ttc_seq_num, true);
+        Ok(request)
     }
 
     /// Cancel an abandoned call and permanently close its transport.
@@ -8253,6 +8517,14 @@ impl Connection {
     /// * responses are read for every operation even after a server error --
     ///   the server answers each message in both pipeline modes, so callers
     ///   parse per-operation payloads and decide error semantics.
+    ///
+    /// To parse the payloads yourself, put [`Self::db_time_zone`] into the
+    /// `ClientCapabilities` you pass to the parser: its default is UTC, and
+    /// `TIMESTAMP WITH LOCAL TIME ZONE` values would be wrong in a database
+    /// with another time zone. [`Self::run_pipeline_decoded`] does this.
+    ///
+    /// The connection does not see what the payloads say. If an operation moves
+    /// the session to another container, [`Self::db_time_zone`] does not change.
     pub async fn run_pipeline(
         &mut self,
         cx: &Cx,
@@ -8283,6 +8555,11 @@ impl Connection {
         } else {
             TNS_PIPELINE_MODE_ABORT_ON_ERROR
         };
+        // Build everything before the first packet goes out. A request that
+        // cannot be built, for example because of a bind value, would otherwise
+        // leave the server in the middle of a pipeline.
+        let mut ttc_seq_num = self.ttc_seq_num;
+        let mut op_payloads = Vec::with_capacity(requests.len());
         for (index, request) in requests.iter().enumerate() {
             let token_num = index as u64 + 1;
             let mut payload = Vec::new();
@@ -8297,10 +8574,10 @@ impl Connection {
                 // next message; it is consumed before the begin-pipeline
                 // piggyback's sequence number, matching the ordinary execute
                 // path where the close-cursors piggyback is prepended first.
-                if let Some(close_piggyback) = self.take_close_cursors_piggyback() {
+                if let Some(close_piggyback) = self.close_cursors_piggyback(&mut ttc_seq_num) {
                     payload.extend_from_slice(&close_piggyback);
                 }
-                let piggyback_seq = next_ttc_sequence(&mut self.ttc_seq_num);
+                let piggyback_seq = next_ttc_sequence(&mut ttc_seq_num);
                 payload.extend_from_slice(&build_begin_pipeline_piggyback(
                     piggyback_seq,
                     token_num,
@@ -8308,7 +8585,7 @@ impl Connection {
                 ));
                 first_packet_flags |= TNS_DATA_FLAGS_BEGIN_PIPELINE;
             }
-            let seq_num = next_ttc_sequence(&mut self.ttc_seq_num);
+            let seq_num = next_ttc_sequence(&mut ttc_seq_num);
             match request {
                 PipelineRequest::Execute {
                     sql,
@@ -8328,7 +8605,8 @@ impl Connection {
                             bind_rows,
                             ExecuteOptions::default()
                                 .with_token_num(token_num)
-                                .with_max_string_size(self.capabilities.max_string_size),
+                                .with_max_string_size(self.capabilities.max_string_size)
+                                .with_db_time_zone(self.capabilities.db_time_zone),
                             self.capabilities.ttc_field_version,
                         )?,
                     );
@@ -8342,6 +8620,11 @@ impl Connection {
                     ));
                 }
             }
+            op_payloads.push((payload, first_packet_flags));
+        }
+        let end_payload = build_end_pipeline_payload_with_seq(next_ttc_sequence(&mut ttc_seq_num));
+        self.commit_built_request(ttc_seq_num, false);
+        for (payload, first_packet_flags) in op_payloads {
             trace_query_bytes("PIPELINE op payload", &payload);
             self.core
                 .send_data_packet_with_flags(
@@ -8353,8 +8636,6 @@ impl Connection {
                 )
                 .await?;
         }
-        let seq_num = next_ttc_sequence(&mut self.ttc_seq_num);
-        let end_payload = build_end_pipeline_payload_with_seq(seq_num);
         trace_query_bytes("PIPELINE end payload", &end_payload);
         self.core
             .send_data_packet(cx, &end_payload, self.sdu)
@@ -8426,14 +8707,17 @@ impl Connection {
                     }
                 }
                 PipelineRequest::Execute { sql, bind_rows, .. } => {
-                    self.note_parse(parse_query_response_with_binds_options_columns_and_limits(
-                        payload,
-                        self.capabilities,
-                        bind_rows.first().map(Vec::as_slice).unwrap_or(&[]),
-                        ExecuteOptions::default(),
-                        &[],
-                        self.protocol_limits,
-                    ))
+                    let limits = self.protocol_limits;
+                    self.note_execute_response(bind_rows, |capabilities| {
+                        parse_query_response_with_binds_options_columns_and_limits(
+                            payload,
+                            capabilities,
+                            bind_rows.first().map(Vec::as_slice).unwrap_or(&[]),
+                            ExecuteOptions::default(),
+                            &[],
+                            limits,
+                        )
+                    })
                     .inspect(|result| {
                         // Track open query cursors so a later op or a follow-up
                         // fetch on this connection does not collide with them.
@@ -11651,6 +11935,39 @@ fn parse_db_unique_name(data: &std::collections::BTreeMap<String, String>) -> Op
     data.get("AUTH_SC_REAL_DBUNIQUE_NAME").cloned()
 }
 
+/// Database ID of the container the login opened. The server ends this key
+/// with a NUL byte.
+fn parse_db_id(data: &std::collections::BTreeMap<String, String>) -> Option<u32> {
+    data.get("AUTH_DB_ID\0")
+        .or_else(|| data.get("AUTH_DB_ID"))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// Capabilities of a new session. A server that did not send its time zone
+/// leaves it unknown; it must not count as UTC.
+fn session_capabilities(
+    negotiated: Option<ClientCapabilities>,
+    db_time_zone: Option<DbTimeZone>,
+) -> ClientCapabilities {
+    ClientCapabilities {
+        db_time_zone: db_time_zone.unwrap_or(DbTimeZone::NotReported),
+        ..negotiated.unwrap_or_default()
+    }
+}
+
+/// ORA-24964: ALTER SESSION SET CONTAINER error. The server answers so whether or
+/// not the session moved; the container it reports tells which.
+const ORA_SET_CONTAINER_FAILED: u32 = 24964;
+
+/// The driver could not convert a value of an otherwise complete response.
+fn is_db_time_zone_error(err: &oracledb_protocol::ProtocolError) -> bool {
+    matches!(
+        err,
+        oracledb_protocol::ProtocolError::NamedDbTimeZone { .. }
+            | oracledb_protocol::ProtocolError::UnknownDbTimeZone { .. }
+    )
+}
+
 fn next_ttc_sequence(seq_num: &mut u8) -> u8 {
     *seq_num = seq_num.wrapping_add(1);
     if *seq_num == 0 {
@@ -11794,6 +12111,30 @@ fn bind_shape_is_compatible(cached: &[BindShapeSlot], new: &[BindShapeSlot]) -> 
         && cached.iter().zip(new).all(|(cached, new)| {
             new.untyped_null || (cached.family == new.family && cached.csfrm == new.csfrm)
         })
+}
+
+/// `ALTER SESSION SET CONTAINER = ...` sent as a statement of its own, with or
+/// without a `SERVICE` clause.
+fn statement_sets_container(sql: &str) -> bool {
+    let mut cursor = SqlStatementCursor::new(sql);
+    let is_clause = ["alter", "session", "set", "container"]
+        .iter()
+        .all(|expected| {
+            cursor
+                .next_keyword()
+                .is_some_and(|keyword| keyword.eq_ignore_ascii_case(expected))
+        });
+    cursor.skip_trivia();
+    is_clause && cursor.peek() == Some(b'=')
+}
+
+/// The cursor a bind hands to the server, if it is one.
+fn bound_cursor_id(value: &BindValue) -> Option<u32> {
+    match value {
+        BindValue::Cursor { cursor_id } => Some(*cursor_id),
+        BindValue::InOut { value, .. } => bound_cursor_id(value),
+        _ => None,
+    }
 }
 
 /// Returns whether Oracle will execute `sql` on its row-producing path.
@@ -14160,6 +14501,8 @@ mod tests {
             db_unique_name: None,
             capabilities: ClientCapabilities::default(),
             protocol_limits: ProtocolLimits::DEFAULT,
+            home_db_id: None,
+            home_db_time_zone: DbTimeZone::UTC,
             ttc_seq_num: 0,
             sdu: 8192,
             protocol_version: 0,
@@ -14984,8 +15327,10 @@ mod tests {
         assert!(!conn.in_use_cursors.contains(&37));
         assert!(!conn.copied_cursors.contains(&37));
         assert!(!conn.lob_prefetch_cursors.contains(&37));
-        assert!(conn.take_close_cursors_piggyback().is_some());
-        assert!(conn.take_close_cursors_piggyback().is_none());
+        let mut ttc_seq_num = conn.ttc_seq_num;
+        assert!(conn.close_cursors_piggyback(&mut ttc_seq_num).is_some());
+        conn.commit_built_request(ttc_seq_num, false);
+        assert!(conn.close_cursors_piggyback(&mut ttc_seq_num).is_none());
         drop(conn);
         server.join().expect("server joins");
     }
@@ -15473,6 +15818,754 @@ mod tests {
         assert_eq!(first.cell(1, 0).and_then(QueryValue::as_i64), Some(2));
         assert_eq!(next.rows.len(), 1);
         assert_eq!(next.cell(0, 0).and_then(QueryValue::as_i64), Some(3));
+        Ok(())
+    }
+
+    /// The value error must come after the whole response was read. Raised by
+    /// the completion check on the first packet, it would cost the session.
+    #[test]
+    fn refused_ltz_value_leaves_a_classic_session_usable() -> Result<()> {
+        // 2026-06-01 14:00:07 in the database time zone.
+        const LTZ_ROW: [u8; 9] = [7, 7, 120, 126, 6, 1, 15, 1, 8];
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            for _ in 0..2 {
+                assert_eq!(read_one_wire_packet(&mut socket), TNS_PACKET_TYPE_DATA);
+                let mut last = LTZ_ROW.to_vec();
+                last.extend_from_slice(&[oracledb_protocol::thin::TNS_MSG_TYPE_STATUS, 0, 0]);
+                socket.write_all(&data_packet(&LTZ_ROW, false))?;
+                socket.write_all(&data_packet(&last, false))?;
+                socket.flush()?;
+            }
+            Ok(())
+        });
+        let columns =
+            vec![
+                ColumnMetadata::new("V", oracledb_protocol::thin::ORA_TYPE_NUM_TIMESTAMP_LTZ)
+                    .with_buffer_size(11)
+                    .with_max_size(11),
+            ];
+        let runtime = build_io_runtime()?;
+        let (error, dead, next) = runtime.block_on(async {
+            let cx = test_cx()?;
+            let stream = TcpStream::connect(addr).await?;
+            let (read, write) = transport::plain_split(stream);
+            let mut connection = loopback_connection(read, write);
+            connection.supports_end_of_response = false;
+            connection.capabilities.db_time_zone = DbTimeZone::NamedRegion(None);
+            let error = connection
+                .fetch_rows_with_columns(&cx, 42, 2, &columns, None)
+                .await
+                .expect_err("an LTZ value in a named region must be refused");
+            let dead = connection.is_dead();
+            // The same session with a fixed offset, to read the next response.
+            connection.capabilities.db_time_zone = DbTimeZone::Fixed {
+                offset_minutes: 120,
+            };
+            let next = connection
+                .fetch_rows_with_columns(&cx, 42, 2, &columns, None)
+                .await?;
+            Ok::<_, Error>((error, dead, next))
+        })?;
+        server.join().expect("classic LTZ server joins")?;
+        assert!(matches!(
+            error,
+            Error::Protocol(oracledb_protocol::ProtocolError::NamedDbTimeZone { .. })
+        ));
+        assert!(!dead, "the session must stay usable");
+        assert_eq!(next.rows.len(), 2);
+        assert_eq!(
+            next.cell(1, 0),
+            Some(&QueryValue::DateTime {
+                year: 2026,
+                month: 6,
+                day: 1,
+                hour: 12,
+                minute: 0,
+                second: 7,
+                nanosecond: 0,
+            })
+        );
+        Ok(())
+    }
+
+    /// The end-of-call message of a successful execute.
+    fn end_of_call(payload: &mut oracledb_protocol::wire::TtcWriter, cursor_id: u16, txn: bool) {
+        use oracledb_protocol::thin::{TNS_EOCS_FLAGS_TXN_IN_PROGRESS, TNS_MSG_TYPE_ERROR};
+        payload.write_u8(TNS_MSG_TYPE_ERROR);
+        payload.write_ub4(if txn {
+            TNS_EOCS_FLAGS_TXN_IN_PROGRESS
+        } else {
+            0
+        });
+        payload.write_raw(&[0; 5]); // sequence, row, error number, two array errors
+        payload.write_ub2(cursor_id);
+        payload.write_raw(&[0; 7]); // position, five skipped bytes, warnings
+        payload.write_raw(&[0; 5]); // rowid
+        payload.write_raw(&[0; 6]); // OS error, two skipped bytes, padding, iterations, OER
+        payload.write_raw(&[0; 3]); // batch errors, offsets, messages
+        payload.write_raw(&[0; 4]); // error number, row count, SQL type, checksum
+    }
+
+    /// A SYNC piggyback with one binary value.
+    fn sync_piggyback(
+        payload: &mut oracledb_protocol::wire::TtcWriter,
+        keyword: u16,
+        value: &[u8],
+    ) {
+        payload.write_u8(oracledb_protocol::thin::TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK);
+        payload.write_u8(5); // SYNC
+        payload.write_ub2(0);
+        payload.write_u8(0);
+        payload.write_ub2(1);
+        payload.write_u8(0);
+        payload.write_ub2(0); // no text value
+        payload.write_ub2(value.len() as u16);
+        payload.write_bytes_with_length(value).expect("value");
+        payload.write_ub2(keyword);
+        payload.write_ub4(0);
+    }
+
+    /// Answer to `update ... returning ltz into :1` that leaves a transaction
+    /// and cursor 42 open, and can also start a sessionless transaction.
+    fn returning_ltz_response(sessionless: bool) -> Vec<u8> {
+        let mut payload = oracledb_protocol::wire::TtcWriter::new();
+        if sessionless {
+            sync_piggyback(
+                &mut payload,
+                oracledb_protocol::thin::TNS_KEYWORD_NUM_TRANSACTION_ID,
+                &[7, 7, 0x40, 1],
+            );
+        }
+        payload.write_u8(oracledb_protocol::thin::TNS_MSG_TYPE_ROW_DATA);
+        payload.write_ub4(1); // one row returned
+        payload.write_raw(&[7, 120, 126, 6, 1, 15, 1, 8]);
+        payload.write_sb4(0);
+        end_of_call(&mut payload, 42, true);
+        payload.write_u8(TNS_MSG_TYPE_END_OF_RESPONSE);
+        payload.into_bytes()
+    }
+
+    fn returning_ltz_bind() -> Vec<BindValue> {
+        vec![BindValue::ReturnOutput {
+            ora_type_num: oracledb_protocol::thin::ORA_TYPE_NUM_TIMESTAMP_LTZ,
+            csfrm: 0,
+            buffer_size: 11,
+        }]
+    }
+
+    fn ltz_bind() -> Vec<BindValue> {
+        vec![BindValue::Timestamp {
+            ora_type_num: oracledb_protocol::thin::ORA_TYPE_NUM_TIMESTAMP_LTZ,
+            year: 2026,
+            month: 6,
+            day: 1,
+            hour: 12,
+            minute: 0,
+            second: 7,
+            nanosecond: 0,
+        }]
+    }
+
+    fn is_refused_ltz<T>(result: &Result<T>) -> bool {
+        matches!(result, Err(Error::Protocol(err)) if is_db_time_zone_error(err))
+    }
+
+    /// Answers each entry of `script` after reading that many request packets,
+    /// and returns the payloads of all requests.
+    pub(crate) fn with_scripted_server<T>(
+        script: Vec<(usize, Vec<u8>)>,
+        run: impl AsyncFnOnce(&Cx, &mut Connection) -> Result<T>,
+    ) -> Result<(T, Vec<Vec<u8>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || -> std::io::Result<Vec<Vec<u8>>> {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut requests = Vec::new();
+            for (request_packets, response) in script {
+                for _ in 0..request_packets {
+                    requests.push(read_one_wire_data_payload(&mut socket));
+                }
+                socket.write_all(&response)?;
+            }
+            Ok(requests)
+        });
+        let runtime = build_io_runtime()?;
+        let value = runtime.block_on(async {
+            let cx = test_cx()?;
+            let stream = TcpStream::connect(addr).await?;
+            let (read, write) = transport::plain_split(stream);
+            let mut connection = loopback_connection(read, write);
+            connection.capabilities.db_time_zone = DbTimeZone::NamedRegion(None);
+            run(&cx, &mut connection).await
+        })?;
+        Ok((value, server.join().expect("scripted server joins")?))
+    }
+
+    /// Refusing a value must not hide what the statement did on the server.
+    #[test]
+    fn refused_ltz_value_keeps_transaction_state_and_closes_the_cursor() -> Result<()> {
+        const SQL: &str = "update t set id = id returning v into :1";
+        for busy_original in [false, true] {
+            // A sessionless start sets the transaction flag by itself, so the
+            // other case shows that the end-of-call bit is taken over.
+            let sessionless = !busy_original;
+            let ((), requests) = with_scripted_server(
+                vec![
+                    (1, data_packet(&returning_ltz_response(sessionless), true)),
+                    (
+                        1,
+                        data_packet(&synthetic_pipeline_execute_response_payload(), true),
+                    ),
+                ],
+                async |cx, connection| {
+                    if busy_original {
+                        // Another live cursor owns the cached statement, so this
+                        // execute parses a copy.
+                        connection.statement_cache.push(CachedStatement {
+                            sql: SQL.into(),
+                            cursor_id: 7,
+                            bind_shape: Vec::new(),
+                        });
+                        connection.in_use_cursors.insert(7);
+                    }
+                    let result = connection
+                        .execute_raw(
+                            cx,
+                            SQL,
+                            1,
+                            &[returning_ltz_bind()],
+                            ExecuteOptions::default(),
+                            None,
+                        )
+                        .await;
+                    assert!(is_refused_ltz(&result), "{result:?}");
+                    assert!(connection.transaction_in_progress());
+                    assert_eq!(connection.sessionless_data.is_some(), sessionless);
+                    assert_eq!(connection.cursors_to_close, [42]);
+                    assert_eq!(connection.statement_cache.len(), usize::from(busy_original));
+                    connection
+                        .execute_raw(
+                            cx,
+                            "select 1 from dual",
+                            1,
+                            &[],
+                            ExecuteOptions::default(),
+                            None,
+                        )
+                        .await?;
+                    assert!(connection.cursors_to_close.is_empty());
+                    Ok(())
+                },
+            )?;
+            let close_42 = oracledb_protocol::thin::build_close_cursors_piggyback(&[42], 2, 24);
+            assert!(requests[1].starts_with(&close_42), "{:02x?}", requests[1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_ltz_value_in_a_pipeline_keeps_the_same_state() -> Result<()> {
+        let mut responses = Vec::new();
+        responses.extend(data_packet(&returning_ltz_response(true), true));
+        responses.extend(data_packet(
+            &synthetic_pipeline_execute_response_payload(),
+            true,
+        ));
+        responses.extend(data_packet(&[TNS_MSG_TYPE_END_OF_RESPONSE], true));
+        with_scripted_server(vec![(3, responses)], async |cx, connection| {
+            let results = connection
+                .run_pipeline_decoded(
+                    cx,
+                    &[
+                        PipelineRequest::Execute {
+                            sql: "update t set id = id returning v into :1".into(),
+                            bind_rows: vec![returning_ltz_bind()],
+                            prefetch_rows: 1,
+                        },
+                        PipelineRequest::Execute {
+                            sql: "select 1 from dual".into(),
+                            bind_rows: Vec::new(),
+                            prefetch_rows: 1,
+                        },
+                    ],
+                    true,
+                )
+                .await?;
+            assert!(is_refused_ltz(&results[0]));
+            assert!(results[1].is_ok());
+            assert_eq!(connection.cursors_to_close, [42]);
+            assert!(connection.sessionless_data.is_some());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Everything a request takes from the connection must still be there when
+    /// the request could not be built.
+    #[test]
+    fn a_request_that_cannot_be_built_leaves_the_connection_unchanged() -> Result<()> {
+        const TAKEN: &str = "select :1 from dual";
+        let ((), requests) = with_scripted_server(
+            vec![(
+                1,
+                data_packet(&synthetic_pipeline_execute_response_payload(), true),
+            )],
+            async |cx, connection| {
+                connection.cursors_to_close = vec![42];
+                connection.sessionless_data = Some(SessionlessData {
+                    transaction_id: b"txn".to_vec(),
+                    timeout: 60,
+                    operation: TNS_TPC_TXN_START,
+                    flags: TPC_TXN_FLAGS_NEW,
+                    piggyback_pending: true,
+                    started_on_server: false,
+                });
+                let unchanged = |connection: &Connection| {
+                    let sessionless = connection.sessionless_data.as_ref().expect("transaction");
+                    assert_eq!(connection.cursors_to_close, [42]);
+                    assert!(sessionless.piggyback_pending);
+                    assert_eq!(sessionless.operation, TNS_TPC_TXN_START);
+                    assert_eq!(connection.ttc_seq_num, 0);
+                };
+
+                // A value the driver refuses, also with a suspend that must not
+                // be left for the next statement.
+                for options in [
+                    ExecuteOptions::default(),
+                    ExecuteOptions::default().with_suspend_on_success(true),
+                ] {
+                    let result = connection
+                        .execute_raw(
+                            cx,
+                            "insert into t values (:1)",
+                            1,
+                            &[ltz_bind()],
+                            options,
+                            None,
+                        )
+                        .await;
+                    assert!(is_refused_ltz(&result), "{result:?}");
+                    unchanged(connection);
+                }
+                // More binds than allowed: another way for the build to fail.
+                let limits = connection.protocol_limits;
+                connection.protocol_limits.max_binds = 1;
+                let result = connection
+                    .execute_raw(
+                        cx,
+                        "insert into t values (:1, :2)",
+                        1,
+                        &[vec![BindValue::Null, BindValue::Null]],
+                        ExecuteOptions::default(),
+                        None,
+                    )
+                    .await;
+                assert!(result.is_err());
+                unchanged(connection);
+                connection.protocol_limits = limits;
+                // The second operation of a pipeline. Its first must not be sent.
+                let result = connection
+                    .run_pipeline_decoded(
+                        cx,
+                        &[
+                            PipelineRequest::Commit,
+                            PipelineRequest::Execute {
+                                sql: "insert into t values (:1)".into(),
+                                bind_rows: vec![ltz_bind()],
+                                prefetch_rows: 1,
+                            },
+                        ],
+                        true,
+                    )
+                    .await;
+                assert!(is_refused_ltz(&result));
+                unchanged(connection);
+
+                // The first request that reaches the server carries both.
+                connection
+                    .execute_raw(
+                        cx,
+                        "select 1 from dual",
+                        1,
+                        &[],
+                        ExecuteOptions::default(),
+                        None,
+                    )
+                    .await?;
+                assert!(connection.cursors_to_close.is_empty());
+
+                // An open cursor taken out of the statement cache is not lost.
+                connection.statement_cache.push(CachedStatement {
+                    sql: TAKEN.into(),
+                    cursor_id: 9,
+                    bind_shape: bind_type_shape(&[ltz_bind()]),
+                });
+                let result = connection
+                    .execute_raw(
+                        cx,
+                        TAKEN,
+                        1,
+                        &[ltz_bind()],
+                        ExecuteOptions::default().with_cache_statement(false),
+                        None,
+                    )
+                    .await;
+                assert!(is_refused_ltz(&result), "{result:?}");
+                assert_eq!(connection.cursors_to_close, [9]);
+                Ok(())
+            },
+        )?;
+        let mut expected = oracledb_protocol::thin::build_close_cursors_piggyback(&[42], 1, 24);
+        expected.extend(build_sessionless_piggyback(
+            2,
+            0,
+            TNS_TPC_TXN_START,
+            TPC_TXN_FLAGS_NEW | TPC_TXN_FLAGS_SESSIONLESS,
+            60,
+            Some(b"txn"),
+        ));
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with(&expected), "{:02x?}", requests[0]);
+        Ok(())
+    }
+
+    /// `ALTER SESSION SET CONTAINER` run from PL/SQL reports ORA-24964 like a
+    /// refused one, but the session has moved.
+    #[test]
+    fn ltz_values_are_refused_after_the_session_moved_to_another_container() -> Result<()> {
+        use oracledb_protocol::{ProtocolError, ServerErrorDetails};
+        const HOME: u32 = 1_506_701_346;
+        const OTHER: u32 = 1_073_356_402;
+        let login_zone = DbTimeZone::Fixed {
+            offset_minutes: 120,
+        };
+        let error = |container_db_id| {
+            Err::<(), _>(ProtocolError::ServerErrorInfo(Box::new(
+                ServerErrorDetails {
+                    code: 24964,
+                    container_db_id,
+                    ..ServerErrorDetails::default()
+                },
+            )))
+        };
+        // The move and an LTZ value in the same response.
+        let mut moved = oracledb_protocol::wire::TtcWriter::new();
+        sync_piggyback(&mut moved, 177, &OTHER.to_be_bytes());
+        moved.write_raw(&returning_ltz_response(true));
+        with_scripted_server(
+            vec![(1, data_packet(&moved.into_bytes(), true))],
+            async |cx, connection| {
+                connection.home_db_id = Some(HOME);
+                connection.home_db_time_zone = login_zone;
+                connection.capabilities.db_time_zone = login_zone;
+
+                let _ = connection.note_parse(error(Some(HOME)));
+                assert_eq!(connection.db_time_zone(), login_zone, "refused switch");
+                let _ = connection.note_parse(error(Some(OTHER)));
+                assert_eq!(connection.db_time_zone(), DbTimeZone::OtherContainer);
+                let _ = connection.note_parse(error(Some(HOME)));
+                assert_eq!(connection.db_time_zone(), login_zone, "back again");
+                let _ = connection.note_parse(error(None));
+                assert_eq!(connection.db_time_zone(), DbTimeZone::OtherContainer);
+                connection.capabilities.db_time_zone = login_zone;
+
+                let result = connection
+                    .execute_raw(
+                        cx,
+                        "begin move_and_return(:1); end;",
+                        1,
+                        &[returning_ltz_bind()],
+                        ExecuteOptions::default(),
+                        None,
+                    )
+                    .await;
+                let message = result.expect_err("moved session").to_string();
+                assert!(message.contains("moved to another container"), "{message}");
+                assert_eq!(connection.db_time_zone(), DbTimeZone::OtherContainer);
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Answer of Oracle 23ai to `select dbtimezone from sys.dual`, with `text` in
+    /// place of the captured value.
+    fn dbtimezone_response(text: &str) -> Vec<u8> {
+        const BEFORE: &str = concat!(
+            "10178fbff1bbc814e5decb5cbeaf53159604787e0c16101621010601018201800000",
+            "010600000000020369010106023ffe010a010a0a444254494d455a4f4e4500000000",
+            "000000000000010707787e0c1610162100021fe801020102000622010100010a0000",
+            "0007",
+        );
+        const AFTER: &str = concat!(
+            "08010603f3b6a600010200000000000004010102524c010102057b00000102011b03",
+            "000000000000000000000000030001010000000002057b0101010300194f52412d30",
+            "313430333a206e6f206461746120666f756e640a1d",
+        );
+        let bytes = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex digits"))
+                .collect()
+        };
+        let mut response = bytes(BEFORE);
+        response.push(u8::try_from(text.len()).expect("short text"));
+        response.extend_from_slice(text.as_bytes());
+        response.extend(bytes(AFTER));
+        response
+    }
+
+    /// Answer to an `ALTER SESSION SET CONTAINER` the server accepted.
+    fn moved_response(db_id: u32) -> Vec<u8> {
+        let mut payload = oracledb_protocol::wire::TtcWriter::new();
+        sync_piggyback(&mut payload, 177, &db_id.to_be_bytes());
+        end_of_call(&mut payload, 0, false);
+        payload.write_u8(TNS_MSG_TYPE_END_OF_RESPONSE);
+        payload.into_bytes()
+    }
+
+    /// The answer to a direct switch does not contain the time zone, and the
+    /// server also accepts one to a named region, so the driver has to ask.
+    #[test]
+    fn after_a_direct_container_switch_the_driver_asks_for_the_time_zone() -> Result<()> {
+        const HOME: u32 = 1_506_701_346;
+        const OTHER: u32 = 1_073_356_402;
+        const PLAIN: &str = "alter session set container=OTHER";
+        const LONG: &str =
+            "-- go\n/* x */ Alter SESSION /* y */ set\tCONTAINER -- z\n = other SERVICE=s";
+        let fixed = |offset_minutes| DbTimeZone::Fixed { offset_minutes };
+        for (sql, answer, expected) in [
+            (PLAIN, Some("+05:00"), fixed(300)),
+            (LONG, Some("-03:30"), fixed(-210)),
+            (
+                LONG,
+                Some("Europe/Vienna"),
+                DbTimeZone::from_dbtimezone("Europe/Vienna").unwrap(),
+            ),
+            (
+                "begin execute immediate 'alter session set container=OTHER'; end;",
+                None,
+                DbTimeZone::OtherContainer,
+            ),
+            (
+                "/* alter session set container=OTHER */ select f('OTHER') from dual",
+                None,
+                DbTimeZone::OtherContainer,
+            ),
+        ] {
+            let mut script = vec![(1, data_packet(&moved_response(OTHER), true))];
+            script.extend(answer.map(|text| (1, data_packet(&dbtimezone_response(text), true))));
+            let ((), requests) = with_scripted_server(script, async |cx, connection| {
+                connection.home_db_id = Some(HOME);
+                connection.home_db_time_zone = fixed(300);
+                connection.capabilities.db_time_zone = fixed(300);
+                connection
+                    .execute_raw(cx, sql, 1, &[], ExecuteOptions::default(), None)
+                    .await?;
+                assert_eq!(connection.db_time_zone(), expected, "{sql}");
+                if answer.is_some() {
+                    // The new container is home now, the old one is not.
+                    connection.note_container(Some(OTHER));
+                    assert_eq!(connection.db_time_zone(), expected, "{sql}");
+                    connection.note_container(Some(HOME));
+                    assert_eq!(connection.db_time_zone(), DbTimeZone::OtherContainer);
+                }
+                Ok(())
+            })?;
+            assert_eq!(requests.len(), 1 + usize::from(answer.is_some()), "{sql}");
+        }
+
+        // In a pipeline there is no place to ask.
+        let mut response = data_packet(&moved_response(OTHER), true);
+        response.extend(data_packet(&[TNS_MSG_TYPE_END_OF_RESPONSE], true));
+        with_scripted_server(vec![(2, response)], async |cx, connection| {
+            connection.home_db_id = Some(HOME);
+            connection.capabilities.db_time_zone = fixed(300);
+            let request = PipelineRequest::Execute {
+                sql: PLAIN.into(),
+                bind_rows: Vec::new(),
+                prefetch_rows: 1,
+            };
+            let results = connection
+                .run_pipeline_decoded(cx, &[request], true)
+                .await?;
+            assert!(results[0].is_ok(), "{results:?}");
+            assert_eq!(connection.db_time_zone(), DbTimeZone::OtherContainer);
+            Ok(())
+        })?;
+
+        for sql in [
+            "alter session set containers = x",
+            "alter session set container_x = x",
+            "alter session set nls_date_format = 'container='",
+            "alter session set",
+            "alter system set container = x",
+        ] {
+            assert!(!statement_sets_container(sql), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_call_leaves_the_callers_ref_cursor_open() -> Result<()> {
+        let cursor = |cursor_id| {
+            Some(oracledb_protocol::thin::QueryValue::Cursor(Box::new(
+                oracledb_protocol::thin::CursorValue {
+                    cursor_id,
+                    columns: Vec::new(),
+                },
+            )))
+        };
+        with_scripted_server(Vec::new(), async |_cx, connection| {
+            let binds = [vec![BindValue::Cursor { cursor_id: 7 }]];
+            let result = connection.note_execute_response(&binds, {
+                |capabilities| {
+                    capabilities.db_time_zone.offset_minutes()?;
+                    Ok(QueryResult {
+                        out_values: vec![(0, cursor(7)), (1, cursor(9))],
+                        ..QueryResult::default()
+                    })
+                }
+            });
+            assert!(is_refused_ltz(&result), "{result:?}");
+            assert_eq!(connection.cursors_to_close, [9]);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// A function in a query can move the session while a later page is
+    /// computed. That response reports no error.
+    #[test]
+    fn every_row_response_can_report_another_container() -> Result<()> {
+        let mut page = oracledb_protocol::wire::TtcWriter::new();
+        sync_piggyback(&mut page, 177, &1_073_356_402_u32.to_be_bytes());
+        page.write_raw(&synthetic_open_borrowed_fetch_response("1"));
+        let page = data_packet(&page.into_bytes(), true);
+        let columns = vec![
+            ColumnMetadata::new("N", oracledb_protocol::thin::ORA_TYPE_NUM_NUMBER)
+                .with_buffer_size(22)
+                .with_max_size(22),
+        ];
+        for path in ["fetch", "borrowed", "prefetched", "define", "scroll"] {
+            with_scripted_server(vec![(1, page.clone())], async |cx, connection| {
+                let login_zone = DbTimeZone::Fixed {
+                    offset_minutes: 120,
+                };
+                connection.home_db_id = Some(1_506_701_346);
+                connection.home_db_time_zone = login_zone;
+                connection.capabilities.db_time_zone = login_zone;
+                connection.cursor_columns.insert(42, columns.clone());
+                match path {
+                    "fetch" => drop(connection.fetch_rows(cx, 42, 1, None).await?),
+                    "borrowed" => drop(connection.fetch_rows_ref(cx, 42, 1, None).await?),
+                    "prefetched" => {
+                        connection.fetch_rows_request(cx, 42, 1).await?;
+                        drop(connection.fetch_rows_ref_response(cx, 42, None).await?);
+                    }
+                    "define" => drop(
+                        connection
+                            .define_and_fetch_rows_with_columns(cx, 42, 1, &columns, None)
+                            .await?,
+                    ),
+                    _ => drop(
+                        connection
+                            .scroll_cursor(cx, "select n from t", 42, 1, 1, 0)
+                            .await?,
+                    ),
+                }
+                assert_eq!(
+                    connection.db_time_zone(),
+                    DbTimeZone::OtherContainer,
+                    "{path}"
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The driver asks for the time zone only when the server announces it.
+    /// Without an answer the zone is unknown, not UTC.
+    #[test]
+    fn classic_handshake_asks_for_the_time_zone_only_when_announced() -> Result<()> {
+        let announced = decode_golden_packet_hex(include_str!(
+            "../../oracledb-protocol/tests/golden/pre23ai_xe18_protocol_negotiation_response.hex"
+        ));
+        // Its last seven bytes are the runtime capabilities.
+        let mut not_announced = announced.clone();
+        let time_zone_byte = announced.len() - 6;
+        assert_eq!(not_announced[time_zone_byte], 1);
+        not_announced[time_zone_byte] = 0;
+        let with_time_zone = decode_golden_packet_hex(include_str!(
+            "../../oracledb-protocol/tests/golden/pre23ai_xe18_data_types_response.hex"
+        ));
+        let without_time_zone = decode_golden_packet_hex(include_str!(
+            "../../oracledb-protocol/tests/golden/pre23ai_xe18_data_types_response_without_time_zone.hex"
+        ));
+        for (protocol, data_types, zone) in [
+            (
+                announced,
+                with_time_zone,
+                DbTimeZone::Fixed {
+                    offset_minutes: -210,
+                },
+            ),
+            (not_announced, without_time_zone, DbTimeZone::NotReported),
+        ] {
+            let asks = zone != DbTimeZone::NotReported;
+            // Two packets, so the end of the response has to be found.
+            let (first, rest) = data_types.split_at(1000);
+            let mut answer = data_packet(first, false);
+            answer.extend(data_packet(rest, false));
+            let (capabilities, requests) = with_scripted_server(
+                vec![(1, data_packet(&protocol, false)), (1, answer)],
+                async |cx, connection| {
+                    let phase = AtomicU8::new(ConnectPhase::Accept as u8);
+                    connection.core.negotiate_classic(cx, 8192, &phase).await
+                },
+            )?;
+            assert_eq!(capabilities.db_time_zone, zone);
+            assert_eq!(capabilities.charset_id, 873);
+            assert_eq!(requests[1], build_data_types_payload(asks)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn object_ltz_values_are_utc_under_both_type_name_spellings() -> Result<()> {
+        let zone = DbTimeZone::Fixed {
+            offset_minutes: -210,
+        };
+        let wire = vec![120, 126, 6, 1, 21, 31, 8]; // 2026-06-01 20:30:07
+        let at = |day, hour, minute| QueryValue::DateTime {
+            year: 2026,
+            month: 6,
+            day,
+            hour,
+            minute,
+            second: 7,
+            nanosecond: 0,
+        };
+        for (type_name, expected) in [
+            // ALL_TYPE_ATTRS and ALL_COLL_TYPES use the short spelling.
+            ("TIMESTAMP WITH LOCAL TZ", at(2, 0, 0)),
+            ("TIMESTAMP(9) WITH LOCAL TIME ZONE", at(2, 0, 0)),
+            ("TIMESTAMP", at(1, 20, 30)),
+            ("DATE", at(1, 20, 30)),
+        ] {
+            assert_eq!(
+                decode_object_scalar(type_name, wire.clone(), zone)?,
+                expected,
+                "{type_name}"
+            );
+        }
         Ok(())
     }
 
@@ -17966,7 +19059,8 @@ mod tests {
         const CONNECT_STRING: &str = "adb.example.oraclecloud.com/service";
 
         let protocol_payload = build_protocol_negotiation_payload()?;
-        let data_types_payload = build_data_types_payload()?;
+        // The scripted protocol response announces nothing.
+        let data_types_payload = build_data_types_payload(false)?;
         let token_payload = build_auth_phase_two_token_payload_with_pop_and_proxy(
             USER,
             TOKEN,
@@ -18035,7 +19129,13 @@ mod tests {
                 )
                 .await?;
             assert!(auth.session_data.is_empty());
-            assert_eq!(capabilities, ClientCapabilities::default());
+            assert_eq!(
+                capabilities,
+                ClientCapabilities {
+                    db_time_zone: DbTimeZone::NotReported,
+                    ..ClientCapabilities::default()
+                }
+            );
             Ok::<_, Error>(())
         })?;
 
@@ -20940,7 +22040,7 @@ mod tests {
         const FRESH_SQL: &str = "select value from dpl_stream_reuse_fixture";
         const CURSOR_ID: u16 = 73;
 
-        let stream = oracledb_protocol::dpl::encode_direct_path_rows(&[], &[], 1)?;
+        let stream = oracledb_protocol::dpl::encode_direct_path_rows(&[], &[], 1, DbTimeZone::UTC)?;
         let expected_request =
             oracledb_protocol::dpl::build_direct_path_load_stream_payload_with_version(
                 CURSOR_ID,
@@ -21075,7 +22175,7 @@ mod tests {
         const CURSOR_ID: u16 = 73;
 
         let column_names = Vec::<String>::new();
-        let stream = oracledb_protocol::dpl::encode_direct_path_rows(&[], &[], 1)?;
+        let stream = oracledb_protocol::dpl::encode_direct_path_rows(&[], &[], 1, DbTimeZone::UTC)?;
         let field_version = ClientCapabilities::default().ttc_field_version;
         let expected_prepare =
             oracledb_protocol::dpl::build_direct_path_prepare_payload_with_version(

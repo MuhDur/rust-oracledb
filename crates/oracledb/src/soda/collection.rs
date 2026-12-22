@@ -712,6 +712,7 @@ fn server_like_err(message: &str) -> crate::Error {
             row_count: 0,
             rowid: None,
             array_dml_row_counts: None,
+            container_db_id: None,
         },
     )))
 }

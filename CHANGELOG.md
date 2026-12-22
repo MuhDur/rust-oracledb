@@ -53,6 +53,12 @@ Status: unreleased.
   Unknown region IDs fail closed, and a named-region OSON timestamp that
   would need local-time rules is refused. Region IDs and names come from
   Oracle timezone file version 45.
+- `Connection::db_time_zone()` returns the database time zone as a
+  `DbTimeZone`, and `decode_timestamp_ltz_value` decodes a raw
+  `TIMESTAMP WITH LOCAL TIME ZONE` value with it. `DbTimeZone::from_dbtimezone`
+  reads the text of the SQL function `DBTIMEZONE`. `QueryResult`,
+  `BorrowedFetchResult` and `ServerErrorDetails` have a new field
+  `container_db_id` for the container the server reports after a move.
 - The protocol crate's O5LOGON code takes its primitives from a
   `crypto::Provider` (`generate_verifier_with`, `verify_server_response_with`,
   `encrypt_change_password_pair_with`), so a caller can supply them, for
@@ -80,6 +86,13 @@ Status: unreleased.
   `ENABLE` values other than `BROKEN`, `USE_TCP_FAST_OPEN`,
   `CONNECTION_ID_PREFIX`, the DRCP `POOL_*` fields) are accepted and logged
   at debug level.
+- In the protocol crate, `ClientCapabilities`, `ObjectValue` and `AuthResponse`
+  have a new public field `db_time_zone`, `encode_direct_path_rows` and
+  `pack_bindvalue_into_image` take a `DbTimeZone`, and `ExecuteOptions` has
+  `with_db_time_zone`. Code that decodes the raw payloads of `run_pipeline`
+  must pass `Connection::db_time_zone()` in its `ClientCapabilities`.
+  `build_data_types_payload` takes whether to ask for the time zone; ask only
+  if `AuthResponse::announces_db_time_zone` is set.
 - Dependency updates for upstream security fixes: `rustls` 0.23.46,
   `rustls-webpki` 0.103.16 and `ctutils` 0.4.4.
 - PEM wallets, OS root bundles and the IAM token key are parsed with the
@@ -89,6 +102,40 @@ Status: unreleased.
 
 ### Fixed
 
+- `TIMESTAMP WITH LOCAL TIME ZONE` values were wrong whenever the database
+  time zone (`DBTIMEZONE`) is not UTC. **All releases up to and including
+  0.9.3 are affected**: a value read was off by the database offset, and a
+  value bound or direct-path loaded as this type was stored off by the same
+  amount. In a database at `+05:00`, 12:00 UTC was read as 17:00, and writing
+  12:00 stored 07:00 UTC. A value written and read back by the driver looked
+  right, so data written this way by an older version needs checking. The
+  driver now asks the server for the database time zone when it connects and
+  returns and accepts UTC everywhere: columns, OUT and RETURNING binds,
+  cursors, object attributes and collection elements, pipelines, Arrow, binds
+  and direct path loads. Databases at UTC behave as before.
+- If the database time zone is a named region such as `Europe/Vienna`, reading
+  or writing such a value now fails with `ProtocolError::NamedDbTimeZone`
+  instead of returning a wrong time. The server does not send the region's
+  daylight saving rules, and one hour each autumn cannot be told apart. Read
+  the value with `CAST(... AS TIMESTAMP WITH TIME ZONE)` and bind a
+  `BindValue::TimestampTz` to write it. Connecting, NULLs and all other types
+  work.
+- Such values fail with `ProtocolError::UnknownDbTimeZone` when the server
+  does not report its time zone, and after PL/SQL or a function in a query
+  moved the session to another container: that container can have another time
+  zone, so open a new connection to it. After a direct `ALTER SESSION SET
+  CONTAINER` the driver asks for the new time zone itself, with one more round
+  trip. `run_pipeline` and `run_pipeline_decoded` cannot do that.
+- An execute or scroll request that cannot be built, for example because of
+  a bind value or a limit, no longer loses the cursors waiting to be closed
+  or a pending sessionless transaction start or suspend. Repeated often
+  enough, that ended in ORA-01000.
+- A pipeline is built completely before its first packet is sent. An
+  operation that could not be built used to leave the server in the middle
+  of the pipeline.
+- `fetch_all_record_batch`, its columnar variant and `RecordBatchFetch` close
+  the cursor when a later page fails. `RecordBatchFetch::next_batch` then
+  returns `None`.
 - TCPS through a listener that hands the session to a dedicated server: when
   the server answers CONNECT with RESEND carrying the TLS-renegotiation flag
   (`0x08`), the driver runs a fresh TLS handshake on the socket. It used to

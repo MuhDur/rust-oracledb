@@ -395,6 +395,24 @@ pub fn classic_connect_response_is_complete(
     payload: &[u8],
     limits: ProtocolLimits,
 ) -> Result<bool> {
+    connect_response_is_complete(payload, limits, true)
+}
+
+/// [`classic_connect_response_is_complete`] for the answer to
+/// [`build_data_types_payload`]`(false)`, which has no time zone in front of
+/// its type table.
+pub fn data_types_response_without_time_zone_is_complete(
+    payload: &[u8],
+    limits: ProtocolLimits,
+) -> Result<bool> {
+    connect_response_is_complete(payload, limits, false)
+}
+
+fn connect_response_is_complete(
+    payload: &[u8],
+    limits: ProtocolLimits,
+    asked_db_time_zone: bool,
+) -> Result<bool> {
     let Ok(mut reader) = TtcReader::with_limits(payload, limits) else {
         return Ok(false);
     };
@@ -406,11 +424,13 @@ pub fn classic_connect_response_is_complete(
                 Err(ProtocolError::TtcDecode(_)) => return Ok(false),
                 Err(err) => return Err(err),
             },
-            TNS_MSG_TYPE_DATA_TYPES => match skip_data_types_response(&mut reader) {
-                Ok(()) => true,
-                Err(ProtocolError::TtcDecode(_)) => return Ok(false),
-                Err(err) => return Err(err),
-            },
+            TNS_MSG_TYPE_DATA_TYPES => {
+                match read_data_types_response(&mut reader, asked_db_time_zone) {
+                    Ok(_) => true,
+                    Err(ProtocolError::TtcDecode(_)) => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+            }
             TNS_MSG_TYPE_PARAMETER => match parse_return_parameters(&mut reader) {
                 Ok(_) => false,
                 Err(ProtocolError::TtcDecode(_)) => return Ok(false),
@@ -453,17 +473,41 @@ pub fn parse_auth_response_with_limits(
     payload: &[u8],
     limits: ProtocolLimits,
 ) -> Result<AuthResponse> {
+    parse_connect_response(payload, limits, true)
+}
+
+/// [`parse_auth_response_with_limits`] for the answer to
+/// [`build_data_types_payload`]`(false)`; `db_time_zone` stays `None`.
+pub fn parse_data_types_response_without_time_zone(
+    payload: &[u8],
+    limits: ProtocolLimits,
+) -> Result<AuthResponse> {
+    parse_connect_response(payload, limits, false)
+}
+
+fn parse_connect_response(
+    payload: &[u8],
+    limits: ProtocolLimits,
+    asked_db_time_zone: bool,
+) -> Result<AuthResponse> {
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut response = AuthResponse::default();
     while reader.remaining() > 0 {
         let message_type = reader.read_u8()?;
         match message_type {
             TNS_MSG_TYPE_PROTOCOL => {
-                if let Some(capabilities) = skip_protocol_message(&mut reader)? {
+                if let Some((capabilities, announces_db_time_zone)) =
+                    skip_protocol_message(&mut reader)?
+                {
                     response.capabilities = Some(capabilities);
+                    response.announces_db_time_zone = announces_db_time_zone;
                 }
             }
-            TNS_MSG_TYPE_DATA_TYPES => skip_data_types_response(&mut reader)?,
+            TNS_MSG_TYPE_DATA_TYPES => {
+                response.db_time_zone = read_data_types_response(&mut reader, asked_db_time_zone)?
+                    .map(DbTimeZone::from_wire)
+                    .transpose()?;
+            }
             TNS_MSG_TYPE_PARAMETER => {
                 let mut parsed = parse_return_parameters(&mut reader)?;
                 response.session_data.append(&mut parsed.session_data);
@@ -491,6 +535,11 @@ pub fn parse_auth_response_with_limits(
                 })
             }
         }
+    }
+    if let (Some(capabilities), Some(db_time_zone)) =
+        (response.capabilities.as_mut(), response.db_time_zone)
+    {
+        capabilities.db_time_zone = db_time_zone;
     }
     Ok(response)
 }

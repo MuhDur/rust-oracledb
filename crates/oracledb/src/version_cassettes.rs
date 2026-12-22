@@ -740,6 +740,8 @@ fn loopback_for_replay(
         server_version_tuple: None,
         db_unique_name: None,
         capabilities,
+        home_db_id: None,
+        home_db_time_zone: capabilities.db_time_zone,
         ttc_seq_num,
         sdu,
         protocol_version: 0,
@@ -1669,6 +1671,8 @@ fn read_postauth_fixture(lane_id: &str, scenario: PostAuthScenario) -> Result<Po
             ttc_field_version,
             max_string_size,
             charset_id,
+            // Every lane was recorded against a database at UTC.
+            db_time_zone: oracledb_protocol::thin::DbTimeZone::UTC,
         },
         ttc_seq_num,
         supports_end_of_response: eor,

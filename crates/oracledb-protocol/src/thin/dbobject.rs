@@ -245,7 +245,15 @@ pub fn image_write_null(buf: &mut Vec<u8>, atomic_null: bool) {
 /// (nested) and Null/Array values are handled by the caller (the pyshim owns
 /// the recursion and null framing); this serves scalar attributes and
 /// collection elements only.
-pub fn pack_bindvalue_into_image(buf: &mut Vec<u8>, value: &BindValue, csfrm: u8) -> Result<()> {
+///
+/// `db_time_zone` is the database time zone of the connection the image is for;
+/// `TIMESTAMP WITH LOCAL TIME ZONE` attributes are stored in it.
+pub fn pack_bindvalue_into_image(
+    buf: &mut Vec<u8>,
+    value: &BindValue,
+    csfrm: u8,
+    db_time_zone: DbTimeZone,
+) -> Result<()> {
     match value {
         BindValue::Text(text) => {
             let bytes = encode_text_value(text, csfrm);
@@ -299,19 +307,17 @@ pub fn pack_bindvalue_into_image(buf: &mut Vec<u8>, value: &BindValue, csfrm: u8
             nanosecond,
             ora_type_num,
         } => {
-            let bytes = if matches!(*ora_type_num, ORA_TYPE_NUM_TIMESTAMP_TZ) {
-                encode_oracle_timestamp_tz(
-                    *year,
-                    *month,
-                    *day,
-                    *hour,
-                    *minute,
-                    *second,
-                    *nanosecond,
-                )?
-            } else {
-                encode_oracle_timestamp(*year, *month, *day, *hour, *minute, *second, *nanosecond)?
-            };
+            let bytes = encode_timestamp_bind(
+                *ora_type_num,
+                *year,
+                *month,
+                *day,
+                *hour,
+                *minute,
+                *second,
+                *nanosecond,
+                db_time_zone,
+            )?;
             image_write_value_bytes(buf, &bytes)
         }
         BindValue::TimestampTz {

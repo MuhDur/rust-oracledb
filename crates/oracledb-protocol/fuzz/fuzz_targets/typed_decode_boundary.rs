@@ -13,13 +13,14 @@ use oracledb_protocol::thin::{
     parse_define_fetch_response_borrowed_with_limits,
     parse_define_fetch_response_with_context_and_limits,
     parse_fetch_response_with_context_and_limits, parse_query_response_borrowed_with_limits,
-    parse_query_response_with_limits, ClientCapabilities, ColumnMetadata, LobValue, QueryValue,
-    CS_FORM_IMPLICIT, CS_FORM_NCHAR, ORA_TYPE_NUM_BINARY_DOUBLE, ORA_TYPE_NUM_BINARY_FLOAT,
-    ORA_TYPE_NUM_BINARY_INTEGER, ORA_TYPE_NUM_BLOB, ORA_TYPE_NUM_BOOLEAN, ORA_TYPE_NUM_CHAR,
-    ORA_TYPE_NUM_CLOB, ORA_TYPE_NUM_DATE, ORA_TYPE_NUM_INTERVAL_DS, ORA_TYPE_NUM_INTERVAL_YM,
-    ORA_TYPE_NUM_JSON, ORA_TYPE_NUM_LONG, ORA_TYPE_NUM_LONG_RAW, ORA_TYPE_NUM_NUMBER,
-    ORA_TYPE_NUM_RAW, ORA_TYPE_NUM_TIMESTAMP, ORA_TYPE_NUM_TIMESTAMP_LTZ,
-    ORA_TYPE_NUM_TIMESTAMP_TZ, ORA_TYPE_NUM_VARCHAR, ORA_TYPE_NUM_VECTOR,
+    parse_query_response_with_limits, ClientCapabilities, ColumnMetadata, DbTimeZone, LobValue,
+    QueryValue, CS_FORM_IMPLICIT, CS_FORM_NCHAR, ORA_TYPE_NUM_BINARY_DOUBLE,
+    ORA_TYPE_NUM_BINARY_FLOAT, ORA_TYPE_NUM_BINARY_INTEGER, ORA_TYPE_NUM_BLOB,
+    ORA_TYPE_NUM_BOOLEAN, ORA_TYPE_NUM_CHAR, ORA_TYPE_NUM_CLOB, ORA_TYPE_NUM_DATE,
+    ORA_TYPE_NUM_INTERVAL_DS, ORA_TYPE_NUM_INTERVAL_YM, ORA_TYPE_NUM_JSON, ORA_TYPE_NUM_LONG,
+    ORA_TYPE_NUM_LONG_RAW, ORA_TYPE_NUM_NUMBER, ORA_TYPE_NUM_RAW, ORA_TYPE_NUM_TIMESTAMP,
+    ORA_TYPE_NUM_TIMESTAMP_LTZ, ORA_TYPE_NUM_TIMESTAMP_TZ, ORA_TYPE_NUM_VARCHAR,
+    ORA_TYPE_NUM_VECTOR,
 };
 use oracledb_protocol::vector::{decode_vector_with_limits, VECTOR_FORMAT_FLOAT32};
 use oracledb_protocol::wire::ProtocolLimits;
@@ -54,6 +55,16 @@ fn caps(selector: u8) -> ClientCapabilities {
         ttc_field_version,
         max_string_size: if selector & 0x10 == 0 { 4000 } else { 32_767 },
         charset_id: if selector & 0x20 == 0 { 873 } else { 2000 },
+        db_time_zone: match selector >> 6 {
+            0 => DbTimeZone::UTC,
+            1 => DbTimeZone::Fixed {
+                offset_minutes: 345,
+            },
+            2 => DbTimeZone::Fixed {
+                offset_minutes: -210,
+            },
+            _ => DbTimeZone::NamedRegion(None),
+        },
     }
 }
 

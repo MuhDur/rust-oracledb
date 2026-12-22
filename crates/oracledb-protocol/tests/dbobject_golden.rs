@@ -19,7 +19,7 @@ extern crate oraclemcp_driver_cx_protocol as oracledb_protocol;
 
 use oracledb_protocol::thin::{
     image_begin, image_finalize, image_write_value_bytes, pack_bindvalue_into_image, BindValue,
-    CS_FORM_IMPLICIT, ORA_TYPE_NUM_TIMESTAMP,
+    DbTimeZone, CS_FORM_IMPLICIT, ORA_TYPE_NUM_TIMESTAMP, ORA_TYPE_NUM_TIMESTAMP_LTZ,
 };
 
 /// Parses every `xxxx : HH HH ... |....|` hex-dump line that follows the named
@@ -132,7 +132,7 @@ fn dbobject_record_image_matches_reference() {
         (BindValue::BinaryInteger("5".into()), CS_FORM_IMPLICIT),
     ];
     for (value, csfrm) in &attrs {
-        pack_bindvalue_into_image(&mut image, value, *csfrm).unwrap();
+        pack_bindvalue_into_image(&mut image, value, *csfrm, DbTimeZone::UTC).unwrap();
     }
     image_finalize(&mut image).unwrap();
 
@@ -154,4 +154,32 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+#[test]
+fn image_stores_ltz_attributes_in_the_database_time_zone() {
+    let pack = |ora_type_num, hour, minute, db_time_zone| {
+        let value = BindValue::Timestamp {
+            ora_type_num,
+            year: 2026,
+            month: 6,
+            day: 1,
+            hour,
+            minute,
+            second: 7,
+            nanosecond: 0,
+        };
+        let mut image = Vec::new();
+        pack_bindvalue_into_image(&mut image, &value, CS_FORM_IMPLICIT, db_time_zone)
+            .map(|()| image)
+    };
+    let zone = DbTimeZone::Fixed {
+        offset_minutes: -210,
+    };
+    assert_eq!(
+        pack(ORA_TYPE_NUM_TIMESTAMP_LTZ, 12, 0, zone).unwrap(),
+        pack(ORA_TYPE_NUM_TIMESTAMP, 8, 30, zone).unwrap()
+    );
+    let region = DbTimeZone::NamedRegion(None);
+    assert!(pack(ORA_TYPE_NUM_TIMESTAMP_LTZ, 12, 0, region).is_err());
 }

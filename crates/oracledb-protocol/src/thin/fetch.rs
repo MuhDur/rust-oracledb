@@ -558,8 +558,12 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
                 break;
             }
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
-                if let Some(update) = skip_server_side_piggyback(&mut reader)? {
-                    result.sessionless_txn_state = Some(update);
+                let updates = skip_server_side_piggyback(&mut reader)?;
+                if updates.txn_state.is_some() {
+                    result.sessionless_txn_state = updates.txn_state;
+                }
+                if updates.container_db_id.is_some() {
+                    result.container_db_id = updates.container_db_id;
                 }
             }
             TNS_MSG_TYPE_IMPLICIT_RESULTSET => {
@@ -623,6 +627,7 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
                 } else if info.number != 0 {
                     let mut details = info.into_details();
                     details.array_dml_row_counts = result.array_dml_row_counts.take();
+                    details.container_db_id = result.container_db_id;
                     return Err(ProtocolError::ServerErrorInfo(Box::new(details)));
                 }
             }
@@ -1145,7 +1150,8 @@ fn parse_column_value_with_lob_mode(
             let Some(bytes) = reader.read_bytes()? else {
                 return Ok(None);
             };
-            decode_datetime_value(&bytes).map(Some)
+            decode_datetime_of_type(&bytes, metadata.ora_type_num, capabilities.db_time_zone)
+                .map(Some)
         }
         ORA_TYPE_NUM_CLOB | ORA_TYPE_NUM_BLOB | ORA_TYPE_NUM_BFILE => {
             parse_lob_value(reader, metadata, lob_decode_mode)
@@ -1153,7 +1159,7 @@ fn parse_column_value_with_lob_mode(
         ORA_TYPE_NUM_VECTOR => parse_vector_value(reader),
         ORA_TYPE_NUM_JSON => parse_json_value(reader),
         ORA_TYPE_NUM_CURSOR => parse_cursor_value(reader, capabilities).map(Some),
-        ORA_TYPE_NUM_OBJECT => parse_object_value(reader, metadata),
+        ORA_TYPE_NUM_OBJECT => parse_object_value(reader, capabilities, metadata),
         _ => Err(ProtocolError::UnsupportedFeature("query column type")),
     }
 }
@@ -1319,7 +1325,11 @@ fn parse_column_slot<'buf>(
         | ORA_TYPE_NUM_TIMESTAMP_LTZ
         | ORA_TYPE_NUM_TIMESTAMP_TZ => with_small_bytes(reader, |bytes| match bytes {
             None => Ok(ColumnSlot::Null),
-            Some(bytes) => match decode_datetime_value(bytes)? {
+            Some(bytes) => match decode_datetime_of_type(
+                bytes,
+                metadata.ora_type_num,
+                capabilities.db_time_zone,
+            )? {
                 QueryValue::DateTime {
                     year,
                     month,
@@ -1459,7 +1469,8 @@ impl BorrowedRowBatch {
     /// each cell, and the per-row start offsets into `buffer`. Use this for
     /// batches with no duplicate-column compression and no LONG trailers (the
     /// common synthetic / test case); the framing-aware
-    /// [`parse_query_response_borrowed`] builds the full form.
+    /// [`parse_query_response_borrowed`] builds the full form. It assumes the
+    /// default [`ClientCapabilities`], so a database time zone of UTC.
     pub fn new(buffer: Vec<u8>, columns: Vec<ColumnMetadata>, row_starts: Vec<usize>) -> Self {
         Self {
             buffer,
@@ -1630,6 +1641,8 @@ pub struct BorrowedFetchResult {
     pub cursor_id: u32,
     /// Total affected/processed row count from the end-of-call error message.
     pub row_count: u64,
+    /// See [`QueryResult::container_db_id`].
+    pub container_db_id: Option<u32>,
 }
 
 /// Walk a fetch/query response payload and produce a [`BorrowedFetchResult`]
@@ -1706,6 +1719,7 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
     let mut more_rows = true;
     let mut cursor_id = 0u32;
     let mut row_count = 0u64;
+    let mut container_db_id = None;
     let mut row_starts: Vec<usize> = Vec::new();
     let mut row_bit_vectors: Vec<Option<Vec<u8>>> = Vec::new();
     let mut any_bit_vector = false;
@@ -1762,7 +1776,8 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
                 response_boundary_seen = true;
             }
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
-                let _ = skip_server_side_piggyback(&mut reader)?;
+                let updates = skip_server_side_piggyback(&mut reader)?;
+                container_db_id = updates.container_db_id.or(container_db_id);
             }
             TNS_MSG_TYPE_FLUSH_OUT_BINDS | TNS_MSG_TYPE_END_OF_RESPONSE => {
                 response_boundary_seen = true;
@@ -1799,9 +1814,9 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
                 if info.number == TNS_ERR_NO_DATA_FOUND && !result_columns.is_empty() {
                     more_rows = false;
                 } else if info.number != 0 && info.number != TNS_ERR_ARRAY_DML_ERRORS {
-                    return Err(ProtocolError::ServerErrorInfo(Box::new(
-                        info.into_details(),
-                    )));
+                    let mut details = info.into_details();
+                    details.container_db_id = container_db_id;
+                    return Err(ProtocolError::ServerErrorInfo(Box::new(details)));
                 }
             }
             _ => {
@@ -1851,6 +1866,7 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
         more_rows,
         cursor_id,
         row_count,
+        container_db_id,
     })
 }
 
@@ -2138,6 +2154,7 @@ mod lob_fetch_shape_tests {
             ttc_field_version: 0,
             max_string_size: 32_767,
             charset_id: 873,
+            db_time_zone: DbTimeZone::UTC,
         };
         let mut writer = TtcWriter::new();
         writer.write_u8(ORA_TYPE_NUM_VARCHAR);
@@ -2327,6 +2344,7 @@ pub(crate) fn parse_json_value(reader: &mut TtcReader<'_>) -> Result<Option<Quer
 
 pub(crate) fn parse_object_value(
     reader: &mut TtcReader<'_>,
+    capabilities: ClientCapabilities,
     metadata: &ColumnMetadata,
 ) -> Result<Option<QueryValue>> {
     let _toid = reader.read_bytes_with_length()?;
@@ -2346,6 +2364,7 @@ pub(crate) fn parse_object_value(
         schema: metadata.object_schema.clone(),
         type_name: metadata.object_type_name.clone(),
         packed_data,
+        db_time_zone: capabilities.db_time_zone,
     }))))
 }
 
@@ -2464,6 +2483,7 @@ mod mutation_decode_tests {
             ttc_field_version,
             max_string_size: 32_767,
             charset_id: 873,
+            db_time_zone: DbTimeZone::UTC,
         }
     }
 
@@ -2809,6 +2829,121 @@ mod mutation_decode_tests {
                     Some(QueryValue::Text("B".to_string()))
                 ]
             )]
+        );
+    }
+
+    /// One wire value through every parser that can return it. A NULL needs no
+    /// time zone, so it stays readable when the database has a named region.
+    #[test]
+    fn ltz_values_are_utc_on_every_fetch_and_bind_path() {
+        let caps_at = |db_time_zone| ClientCapabilities {
+            db_time_zone,
+            ..caps(TNS_CCAP_FIELD_VERSION_23_4)
+        };
+        // 12:00:07 UTC in a database at -03:30.
+        let wire = encode_oracle_timestamp(2026, 6, 1, 8, 30, 7, 500_000_000).expect("wire");
+        let utc = QueryValue::DateTime {
+            year: 2026,
+            month: 6,
+            day: 1,
+            hour: 12,
+            minute: 0,
+            second: 7,
+            nanosecond: 500_000_000,
+        };
+        let columns = [column("V", ORA_TYPE_NUM_TIMESTAMP_LTZ, 0, 11)];
+
+        let mut rows = TtcWriter::new();
+        rows.write_u8(TNS_MSG_TYPE_ROW_DATA);
+        rows.write_bytes_with_length(&wire).expect("cell");
+        rows.write_u8(TNS_MSG_TYPE_ROW_DATA);
+        rows.write_u8(0); // NULL
+        rows.write_u8(TNS_MSG_TYPE_END_OF_RESPONSE);
+        let rows = rows.into_bytes();
+
+        let mut out = TtcWriter::new();
+        out.write_u8(TNS_MSG_TYPE_IO_VECTOR);
+        write_io_vector_body(&mut out, &[16], &[], &[]);
+        out.write_u8(TNS_MSG_TYPE_ROW_DATA);
+        out.write_bytes_with_length(&wire).expect("OUT value");
+        out.write_sb4(0);
+        out.write_u8(TNS_MSG_TYPE_END_OF_RESPONSE);
+        let out = out.into_bytes();
+        let out_bind = [BindValue::Output {
+            ora_type_num: ORA_TYPE_NUM_TIMESTAMP_LTZ,
+            csfrm: 0,
+            buffer_size: 11,
+        }];
+
+        let mut returning = TtcWriter::new();
+        returning.write_u8(TNS_MSG_TYPE_ROW_DATA);
+        returning.write_ub4(1);
+        returning
+            .write_bytes_with_length(&wire)
+            .expect("RETURNING value");
+        returning.write_sb4(0);
+        returning.write_u8(TNS_MSG_TYPE_END_OF_RESPONSE);
+        let returning = returning.into_bytes();
+        let return_bind = [BindValue::ReturnOutput {
+            ora_type_num: ORA_TYPE_NUM_TIMESTAMP_LTZ,
+            csfrm: 0,
+            buffer_size: 11,
+        }];
+
+        let owned = |capabilities| {
+            parse_fetch_response_with_context(&rows, capabilities, &columns, None)
+                .map(|result| result.rows)
+        };
+        let borrowed = |capabilities| {
+            let response = parse_query_response_borrowed(&rows, capabilities, &columns, None)?;
+            let mut values = Vec::new();
+            response.batch.for_each_row_ref(|row| {
+                values.push(vec![row[0].as_ref().map(QueryValueRef::to_owned_value)]);
+                Ok::<(), ProtocolError>(())
+            })?;
+            Ok::<_, ProtocolError>(values)
+        };
+
+        let zone = caps_at(DbTimeZone::Fixed {
+            offset_minutes: -210,
+        });
+        let expected = vec![vec![Some(utc.clone())], vec![None]];
+        assert_eq!(owned(zone).expect("owned"), expected);
+        assert_eq!(borrowed(zone).expect("borrowed"), expected);
+        assert_eq!(
+            parse_query_response_with_binds(&out, zone, &out_bind)
+                .expect("OUT")
+                .out_values,
+            vec![(0, Some(utc.clone()))]
+        );
+        assert_eq!(
+            parse_query_response_with_binds(&returning, zone, &return_bind)
+                .expect("RETURNING")
+                .return_values,
+            vec![(0, vec![Some(utc)])]
+        );
+
+        let region = caps_at(DbTimeZone::NamedRegion(None));
+        for (path, error) in [
+            ("owned", owned(region).err()),
+            ("borrowed", borrowed(region).err()),
+            (
+                "OUT",
+                parse_query_response_with_binds(&out, region, &out_bind).err(),
+            ),
+            (
+                "RETURNING",
+                parse_query_response_with_binds(&returning, region, &return_bind).err(),
+            ),
+        ] {
+            assert!(
+                matches!(error, Some(ProtocolError::NamedDbTimeZone { .. })),
+                "{path}: {error:?}"
+            );
+        }
+        assert_eq!(
+            parse_column_value(&mut TtcReader::new(&[0]), region, &columns[0]).expect("NULL"),
+            None
         );
     }
 
@@ -4557,6 +4692,7 @@ mod fuzz_regression_tests {
             ttc_field_version: fv,
             max_string_size: 32_767,
             charset_id: 873,
+            db_time_zone: DbTimeZone::UTC,
         }
     }
 

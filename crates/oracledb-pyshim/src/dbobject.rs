@@ -11,9 +11,10 @@ use oracledb::protocol::thin::{
     decode_dbobject_binary_double as protocol_decode_dbobject_binary_double,
     decode_dbobject_binary_float as protocol_decode_dbobject_binary_float,
     decode_dbobject_text as protocol_decode_dbobject_text, decode_dbobject_xmltype_text,
-    decode_number_value, image_begin, image_finalize, image_write_length, image_write_null,
-    image_write_value_bytes, pack_bindvalue_into_image, BindValue, ColumnMetadata,
-    DbObjectPackedReader, CS_FORM_IMPLICIT, CS_FORM_NCHAR, ORA_TYPE_NUM_BLOB, ORA_TYPE_NUM_CLOB,
+    decode_number_value, decode_timestamp_ltz_value, image_begin, image_finalize,
+    image_write_length, image_write_null, image_write_value_bytes, pack_bindvalue_into_image,
+    BindValue, ColumnMetadata, DbObjectPackedReader, DbTimeZone, CS_FORM_IMPLICIT, CS_FORM_NCHAR,
+    ORA_TYPE_NUM_BLOB, ORA_TYPE_NUM_CLOB,
 };
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -213,6 +214,8 @@ pub(crate) struct DbObjectAttrImpl {
     pub(crate) max_size: u32,
     pub(crate) precision: i8,
     pub(crate) scale: i8,
+    /// Database time zone of the connection that described the type.
+    pub(crate) db_time_zone: DbTimeZone,
 }
 
 #[pymethods]
@@ -673,7 +676,7 @@ impl DbObjectImpl {
             bind_template_from_type_name(&metadata.dbtype_name, metadata.max_size.max(1));
         let bind = crate::convert::py_value_to_bind_with_template(bound, &template)?;
         let csfrm = image_csfrm_for(&metadata.dbtype_name);
-        pack_bindvalue_into_image(image, &bind, csfrm).map_err(runtime_error)
+        pack_bindvalue_into_image(image, &bind, csfrm, metadata.db_time_zone).map_err(runtime_error)
     }
 }
 
@@ -802,7 +805,12 @@ pub(crate) fn dbobject_unpack_value(
             )
         }
         "DB_TYPE_DATE" | "DB_TYPE_TIMESTAMP" | "DB_TYPE_TIMESTAMP_TZ" | "DB_TYPE_TIMESTAMP_LTZ" => {
-            let value = decode_datetime_value(&bytes).map_err(runtime_error)?;
+            let value = if metadata.dbtype_name == "DB_TYPE_TIMESTAMP_LTZ" {
+                decode_timestamp_ltz_value(&bytes, metadata.db_time_zone)
+            } else {
+                decode_datetime_value(&bytes)
+            }
+            .map_err(runtime_error)?;
             query_value_to_py(py, &Some(value), None, None, true, false, (-127, 0))
         }
         "DB_TYPE_BINARY_FLOAT" => Ok(f64::from(decode_dbobject_binary_float(&bytes)?)
@@ -1172,6 +1180,7 @@ mod tests {
             max_size: 0,
             precision: 0,
             scale: 0,
+            db_time_zone: DbTimeZone::UTC,
         }
     }
 

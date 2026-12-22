@@ -166,6 +166,7 @@ oracledb	crates/oracledb/src/lib.rs	pub fn connect_phase(&self) -> Option<Connec
 oracledb	crates/oracledb/src/lib.rs	pub fn connect_string(&self) -> &str {
 oracledb	crates/oracledb/src/lib.rs	pub fn connection_disposition(&self) -> ConnectionDisposition {
 oracledb	crates/oracledb/src/lib.rs	pub fn create_temp_lob(
+oracledb	crates/oracledb/src/lib.rs	pub fn db_time_zone(&self) -> DbTimeZone {
 oracledb	crates/oracledb/src/lib.rs	pub fn db_unique_name(&self) -> &str {
 oracledb	crates/oracledb/src/lib.rs	pub fn decode_object(
 oracledb	crates/oracledb/src/lib.rs	pub fn define_and_fetch_rows_with_columns(
@@ -377,6 +378,7 @@ oracledb	crates/oracledb/src/lib.rs	pub(crate) fn reset() {
 oracledb	crates/oracledb/src/lib.rs	pub(crate) fn set_force(on: bool) {
 oracledb	crates/oracledb/src/lib.rs	pub(crate) fn snapshot() -> (u64, u64) {
 oracledb	crates/oracledb/src/lib.rs	pub(crate) fn statement_has_cached_cursor(&self, sql: &str) -> bool {
+oracledb	crates/oracledb/src/lib.rs	pub(crate) fn with_scripted_server<T>(
 oracledb	crates/oracledb/src/lib.rs	pub(crate) mod lob_stream;
 oracledb	crates/oracledb/src/lib.rs	pub(crate) mod shape_cache;
 oracledb	crates/oracledb/src/lib.rs	pub(crate) mod tls;
@@ -1150,8 +1152,10 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub fn build_auth_ph
 oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub fn build_auth_phase_two_payload_with_seq(
 oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub fn build_change_password_payload_with_seq(
 oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub fn classic_connect_response_is_complete(
+oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub fn data_types_response_without_time_zone_is_complete(
 oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub fn parse_auth_response(payload: &[u8]) -> Result<AuthResponse> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub fn parse_auth_response_with_limits(
+oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub fn parse_data_types_response_without_time_zone(
 oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub struct TokenPop<'a> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub(crate) fn parse_return_parameters(reader: &mut TtcReader<'_>) -> Result<AuthResponse> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/auth.rs	pub(crate) fn write_auth_header(
@@ -1182,16 +1186,18 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/bind.rs	pub(crate) fn is_out
 oracledb-protocol	crates/oracledb-protocol/src/thin/bind.rs	pub(crate) fn is_return_output(&self) -> bool {
 oracledb-protocol	crates/oracledb-protocol/src/thin/bind.rs	pub(crate) fn public_dbtype_name_from_type_info(ora_type_num: u8, csfrm: u8) -> &'static str {
 oracledb-protocol	crates/oracledb-protocol/src/thin/bind.rs	pub(crate) fn write_bind_metadata_with_type(
-oracledb-protocol	crates/oracledb-protocol/src/thin/bind.rs	pub(crate) fn write_bind_value(writer: &mut TtcWriter, value: &BindValue, csfrm: u8) -> Result<()> {
+oracledb-protocol	crates/oracledb-protocol/src/thin/bind.rs	pub(crate) fn write_bind_value(
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub fn decode_datetime_value(bytes: &[u8]) -> Result<QueryValue> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub fn decode_number_text_into(
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub fn decode_number_value(bytes: &[u8]) -> Result<QueryValue> {
+oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub fn decode_timestamp_ltz_value(bytes: &[u8], db_time_zone: DbTimeZone) -> Result<QueryValue> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub fn encode_number_text(value: &str) -> Result<Vec<u8>> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn adjust_datetime_by_minutes(
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn civil_from_days(days: i64) -> Result<(i32, u8, u8)> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn days_from_civil(year: i32, month: u8, day: u8) -> Result<i64> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn decode_binary_double(bytes: &[u8]) -> Result<f64> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn decode_binary_float(bytes: &[u8]) -> Result<f32> {
+oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn decode_datetime_of_type(
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn decode_interval_ds(bytes: &[u8]) -> Result<QueryValue> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn decode_interval_ym(bytes: &[u8]) -> Result<QueryValue> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn decode_number_parts(
@@ -1203,15 +1209,18 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn enco
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn encode_interval_ym(years: i32, months: i32) -> Result<[u8; 5]> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn encode_oracle_date(
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn encode_oracle_timestamp(
+oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn encode_oracle_timestamp_ltz(
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn encode_oracle_timestamp_tz(
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn encode_oracle_timestamp_tz_with_offset(
+oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn encode_timestamp_bind(
 oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn format_number_digits(
+oracledb-protocol	crates/oracledb-protocol/src/thin/codecs.rs	pub(crate) fn valid_tz_offset_minutes(offset_minutes: i32) -> bool {
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_auth_phase_one_payload(
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_auth_phase_two_token_payload(
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_auth_phase_two_token_payload_with_pop(
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_auth_phase_two_token_payload_with_pop_and_proxy(
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_connect_packet_payload(connect_data: &str, sdu: u16) -> Result<Vec<u8>> {
-oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_data_types_payload() -> Result<Vec<u8>> {
+oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_data_types_payload(ask_db_time_zone: bool) -> Result<Vec<u8>> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_fast_auth_phase_one_payload(
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_fast_auth_token_payload(
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_fast_auth_token_payload_with_pop(
@@ -1222,7 +1231,7 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_func
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn build_protocol_negotiation_payload() -> Result<Vec<u8>> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn connect_data_fits_inline(connect_data: &str) -> bool {
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub fn parse_accept_payload(payload: &[u8]) -> Result<AcceptInfo> {
-oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub(crate) fn skip_data_types_response(reader: &mut TtcReader<'_>) -> Result<()> {
+oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub(crate) fn read_data_types_response<'a>(
 oracledb-protocol	crates/oracledb-protocol/src/thin/connect.rs	pub(crate) fn skip_protocol_message(
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub const CS_FORM_IMPLICIT: u8 = 1;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub const CS_FORM_NCHAR: u8 = 2;
@@ -1437,6 +1446,7 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) cons
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_GSO_DONT_CARE: u16 = 0x0001;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_HAS_REGION_ID: u8 = 0x80;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_JSON_MAX_LENGTH: u32 = 32 * 1024 * 1024;
+oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_KEYWORD_NUM_CONTAINER_DB_ID: u16 = 177;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_LOB_LOC_FLAGS_ABSTRACT: u8 = 0x40;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_LOB_LOC_FLAGS_LITTLE_ENDIAN: u8 = 0x40;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_LOB_LOC_FLAGS_TEMP: u8 = 0x01;
@@ -1467,6 +1477,8 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) cons
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_OBJ_NON_NULL_OID: u8 = 0x02;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_OBJ_NO_PREFIX_SEG: u8 = 0x04;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_PROTOCOL_CHARACTERISTICS: u16 = 0x4f98;
+oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_RCAP_TIME_ZONE: usize = 1;
+oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_RCAP_TIME_ZONE_SENT: u8 = 0x01;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_RCAP_TTC: usize = 6;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_RCAP_TTC_32K: u8 = 0x04;
 oracledb-protocol	crates/oracledb-protocol/src/thin/constants.rs	pub(crate) const TNS_SERVER_PIGGYBACK_AC_REPLAY_CONTEXT: u8 = 8;
@@ -1504,7 +1516,7 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/dbobject.rs	pub fn image_wri
 oracledb-protocol	crates/oracledb-protocol/src/thin/dbobject.rs	pub fn limits(&self) -> crate::wire::ProtocolLimits {
 oracledb-protocol	crates/oracledb-protocol/src/thin/dbobject.rs	pub fn new(bytes: &'a [u8]) -> Self {
 oracledb-protocol	crates/oracledb-protocol/src/thin/dbobject.rs	pub fn new(use_utf16: bool, little_endian: bool) -> Self {
-oracledb-protocol	crates/oracledb-protocol/src/thin/dbobject.rs	pub fn pack_bindvalue_into_image(buf: &mut Vec<u8>, value: &BindValue, csfrm: u8) -> Result<()> {
+oracledb-protocol	crates/oracledb-protocol/src/thin/dbobject.rs	pub fn pack_bindvalue_into_image(
 oracledb-protocol	crates/oracledb-protocol/src/thin/dbobject.rs	pub fn push(&mut self, bytes: &[u8]) -> Result<String> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/dbobject.rs	pub fn read_atomic_null(&mut self, is_collection_context: bool) -> Result<bool> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/dbobject.rs	pub fn read_header(&mut self) -> Result<()> {
@@ -1526,7 +1538,7 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/errors.rs	pub(crate) fn into
 oracledb-protocol	crates/oracledb-protocol/src/thin/errors.rs	pub(crate) fn parse_server_error(
 oracledb-protocol	crates/oracledb-protocol/src/thin/errors.rs	pub(crate) fn parse_server_error_info(
 oracledb-protocol	crates/oracledb-protocol/src/thin/errors.rs	pub(crate) fn read_rowid(reader: &mut TtcReader<'_>) -> Result<Option<String>> {
-oracledb-protocol	crates/oracledb-protocol/src/thin/errors.rs	pub(crate) fn skip_server_side_piggyback(
+oracledb-protocol	crates/oracledb-protocol/src/thin/errors.rs	pub(crate) fn skip_server_side_piggyback(reader: &mut TtcReader<'_>) -> Result<SessionUpdates> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/errors.rs	pub(crate) struct ServerErrorInfo {
 oracledb-protocol	crates/oracledb-protocol/src/thin/execute.rs	pub fn build_close_cursors_piggyback(
 oracledb-protocol	crates/oracledb-protocol/src/thin/execute.rs	pub fn build_execute_payload_with_bind_rows_and_options_with_seq(
@@ -1667,9 +1679,10 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/sessionless.rs	pub fn parse_
 oracledb-protocol	crates/oracledb-protocol/src/thin/sessionless.rs	pub fn parse_tpc_txn_switch_response(
 oracledb-protocol	crates/oracledb-protocol/src/thin/sessionless.rs	pub fn parse_tpc_txn_switch_response_with_limits(
 oracledb-protocol	crates/oracledb-protocol/src/thin/sessionless.rs	pub struct TpcXid<'a> {
-oracledb-protocol	crates/oracledb-protocol/src/thin/sessionless.rs	pub(crate) fn read_keyword_value_pairs_for_txn_state(
+oracledb-protocol	crates/oracledb-protocol/src/thin/sessionless.rs	pub(crate) fn read_session_updates(
 oracledb-protocol	crates/oracledb-protocol/src/thin/sessionless.rs	pub(crate) fn skip_keyword_value_pairs(reader: &mut TtcReader<'_>, num_pairs: u16) -> Result<()> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/sessionless.rs	pub(crate) fn write_tpc_txn_switch_body(
+oracledb-protocol	crates/oracledb-protocol/src/thin/sessionless.rs	pub(crate) struct SessionUpdates {
 oracledb-protocol	crates/oracledb-protocol/src/thin/subscr.rs	pub enum NotificationRecord {
 oracledb-protocol	crates/oracledb-protocol/src/thin/subscr.rs	pub fn build_notify_payload_with_seq(
 oracledb-protocol	crates/oracledb-protocol/src/thin/subscr.rs	pub fn build_subscribe_payload_with_seq(
@@ -1688,9 +1701,12 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/subscr.rs	pub struct MsgRow 
 oracledb-protocol	crates/oracledb-protocol/src/thin/subscr.rs	pub struct MsgTable {
 oracledb-protocol	crates/oracledb-protocol/src/thin/subscr.rs	pub struct NotificationMessage {
 oracledb-protocol	crates/oracledb-protocol/src/thin/subscr.rs	pub struct SubscribeResult {
+oracledb-protocol	crates/oracledb-protocol/src/thin/timezone.rs	pub(super) fn timezone_region_id(name: &str) -> Option<u16> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/timezone.rs	pub(super) fn timezone_region_name(region_id: u16) -> Result<&'static str> {
+oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub const UTC: Self = Self::Fixed { offset_minutes: 0 };
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub const fn id(self) -> u16 {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub enum BindValue {
+oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub enum DbTimeZone {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub enum QueryValue {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub enum QueryValueRef<'buf> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub enum SessionlessTxnState {
@@ -1721,10 +1737,12 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn code(&self) 
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn column_index(&self, name: &str) -> Option<usize> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn csfrm(&self) -> u8 {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn cursor_id(&self) -> u32 {
+oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn db_time_zone(&self) -> DbTimeZone {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn domain_name(&self) -> Option<&str> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn domain_schema(&self) -> Option<&str> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn fetch_orientation(&self) -> u32 {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn fetch_pos(&self) -> u32 {
+oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn from_dbtimezone(text: &str) -> Option<Self> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn from_id(id: u16) -> Result<Self> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn into_parts(self) -> (u32, u32, String) {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn is_array(&self) -> bool {
@@ -1744,6 +1762,7 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn number_from_
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn object_schema(&self) -> Option<&str> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn object_type_name(&self) -> Option<&str> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn offset(&self) -> u32 {
+oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn offset_minutes(self) -> Result<i32> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn ora_type_num(&self) -> u8 {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn parse_only(&self) -> bool {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn precision(&self) -> i8 {
@@ -1766,6 +1785,7 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn with_buffer_
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn with_cache_statement(mut self, enabled: bool) -> Self {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn with_csfrm(mut self, csfrm: u8) -> Self {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn with_cursor_id(mut self, cursor_id: u32) -> Self {
+oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn with_db_time_zone(mut self, db_time_zone: DbTimeZone) -> Self {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn with_domain_name(mut self, domain_name: Option<String>) -> Self {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn with_domain_schema(mut self, domain_schema: Option<String>) -> Self {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub fn with_fetch_orientation(mut self, fetch_orientation: u32) -> Self {
@@ -1807,6 +1827,7 @@ oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub struct OracleTi
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub struct QueryResult {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub struct TpcChangeStateResponse {
 oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub struct TpcSwitchResponse {
+oracledb-protocol	crates/oracledb-protocol/src/thin/types.rs	pub(crate) fn from_wire(bytes: &[u8]) -> Result<Self> {
 oracledb-protocol	crates/oracledb-protocol/src/thin/version_gates.rs	pub(crate) const fn carries_aq_shard_id(ttc_field_version: u8) -> bool {
 oracledb-protocol	crates/oracledb-protocol/src/thin/version_gates.rs	pub(crate) const fn carries_oaccolid(ttc_field_version: u8) -> bool {
 oracledb-protocol	crates/oracledb-protocol/src/thin/version_gates.rs	pub(crate) const fn reads_column_annotations(ttc_field_version: u8) -> bool {

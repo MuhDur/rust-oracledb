@@ -181,6 +181,10 @@ pub const SESSIONLESS_FORMAT_ID: u32 = 0x4e_5c_3e;
 /// Keyword number carrying the (binary) sessionless transaction id / state in
 /// a return-parameter key/value pair (reference constants.pxi:207).
 pub const TNS_KEYWORD_NUM_TRANSACTION_ID: u16 = 201;
+/// Database ID of the current container, four bytes big-endian. Not in
+/// python-oracledb. Observed on 18c, 21c and 23ai: the server sends it when a
+/// statement changes the container, and it equals `AUTH_DB_ID` of a login there.
+pub(crate) const TNS_KEYWORD_NUM_CONTAINER_DB_ID: u16 = 177;
 
 // Sessionless server-state bits, packed in the second-to-last byte of the
 // transaction-id key/value binary payload (reference constants.pxi:608).
@@ -313,6 +317,10 @@ pub(crate) const TNS_CCAP_FIELD_VERSION_23_1: u8 = 17;
 pub(crate) const TNS_CCAP_FIELD_VERSION_23_1_EXT_1: u8 = 18;
 pub(crate) const TNS_CCAP_FIELD_VERSION_23_1_EXT_3: u8 = 20;
 pub(crate) const TNS_CCAP_FIELD_VERSION_23_4: u8 = 24;
+/// Runtime capability byte whose lowest bit says that the data-types messages
+/// carry a time zone. python-oracledb leaves it at 0; go-ora checks it too.
+pub(crate) const TNS_RCAP_TIME_ZONE: usize = 1;
+pub(crate) const TNS_RCAP_TIME_ZONE_SENT: u8 = 0x01;
 pub(crate) const TNS_RCAP_TTC: usize = 6;
 pub(crate) const TNS_RCAP_TTC_32K: u8 = 0x04;
 pub(crate) const TNS_EXEC_OPTION_PARSE: u32 = 0x01;
@@ -372,7 +380,7 @@ pub(crate) const NUMBER_MAX_DIGITS: usize = 40;
 pub(crate) const FAST_AUTH_PREFIX_HEX: &str = concat!(
     "22010100010600707974686f6e2d6f7261636c6564620000000000000d0269036903033506000000",
     "ea180018010100000000002990030703000100cf000004010000001000000c2000b80008640005003",
-    "e02000000000000030b0200000000000500000000000100010001000000020002000a000000080008",
+    "e02000000000000030b0201000000000500000000800000003c3c3c80000000000100010001000000020002000a000000080008",
     "00010000000c000c000a0000001700170001000000180018000100000019001900010000001a001a",
     "00010000001b001b000a0000001c001c00010000001d001d00010000001e001e00010000001f001f",
     "0001000000200020000100000021002100010000000a000a00010000000b000b0001000000280028",

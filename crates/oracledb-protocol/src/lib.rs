@@ -84,6 +84,18 @@ pub enum ProtocolError {
     ServerErrorInfo(Box<ServerErrorDetails>),
     #[error("unsupported feature: {0}")]
     UnsupportedFeature(&'static str),
+    /// A `TIMESTAMP WITH LOCAL TIME ZONE` value was read or bound in a database
+    /// whose own time zone is a named region instead of a fixed offset.
+    #[error(
+        "TIMESTAMP WITH LOCAL TIME ZONE value cannot be converted because the database time \
+         zone is the named region {region}; use CAST(... AS TIMESTAMP WITH TIME ZONE) in the SQL \
+         to read it, or bind a TIMESTAMP WITH TIME ZONE value to write it"
+    )]
+    NamedDbTimeZone { region: &'static str },
+    /// A `TIMESTAMP WITH LOCAL TIME ZONE` value was read or bound while the
+    /// driver does not know the time zone of the database.
+    #[error("TIMESTAMP WITH LOCAL TIME ZONE value cannot be converted because {reason}")]
+    UnknownDbTimeZone { reason: &'static str },
     #[error("missing authentication parameter {key}")]
     MissingAuthParameter { key: &'static str },
     #[error("unsupported password verifier type {verifier_type:#x}")]
@@ -170,6 +182,9 @@ pub struct ServerErrorDetails {
     /// Row counts received before the error when
     /// `executemany(arraydmlrowcounts=True)` was requested.
     pub array_dml_row_counts: Option<Vec<u64>>,
+    /// Container the session is in after the failed call, when the server
+    /// reported it; see [`thin::QueryResult::container_db_id`].
+    pub container_db_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -169,7 +169,7 @@ pub fn oraclemcp_driver_cx_protocol::dpl::build_direct_path_op_payload(u16, u32,
 pub fn oraclemcp_driver_cx_protocol::dpl::build_direct_path_op_payload_with_version(u16, u32, u8, u8) -> alloc::vec::Vec<u8>
 pub fn oraclemcp_driver_cx_protocol::dpl::build_direct_path_prepare_payload(&str, &str, &[alloc::string::String], u8) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
 pub fn oraclemcp_driver_cx_protocol::dpl::build_direct_path_prepare_payload_with_version(&str, &str, &[alloc::string::String], u8, u8) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
-pub fn oraclemcp_driver_cx_protocol::dpl::encode_direct_path_rows(&[oraclemcp_driver_cx_protocol::thin::ColumnMetadata], &[alloc::vec::Vec<oraclemcp_driver_cx_protocol::dpl::DirectPathColumnValue>], u64) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::dpl::DirectPathStream>
+pub fn oraclemcp_driver_cx_protocol::dpl::encode_direct_path_rows(&[oraclemcp_driver_cx_protocol::thin::ColumnMetadata], &[alloc::vec::Vec<oraclemcp_driver_cx_protocol::dpl::DirectPathColumnValue>], u64, oraclemcp_driver_cx_protocol::thin::DbTimeZone) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::dpl::DirectPathStream>
 pub fn oraclemcp_driver_cx_protocol::dpl::parse_direct_path_load_stream_response(&[u8], oraclemcp_driver_cx_protocol::thin::ClientCapabilities) -> oraclemcp_driver_cx_protocol::Result<()>
 pub fn oraclemcp_driver_cx_protocol::dpl::parse_direct_path_load_stream_response_with_limits(&[u8], oraclemcp_driver_cx_protocol::thin::ClientCapabilities, oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<()>
 pub fn oraclemcp_driver_cx_protocol::dpl::parse_direct_path_op_response(&[u8], oraclemcp_driver_cx_protocol::thin::ClientCapabilities) -> oraclemcp_driver_cx_protocol::Result<()>
@@ -713,6 +713,25 @@ pub fn oraclemcp_driver_cx_protocol::thin::BindValue::eq(&self, &oraclemcp_drive
 impl core::fmt::Debug for oraclemcp_driver_cx_protocol::thin::BindValue
 pub fn oraclemcp_driver_cx_protocol::thin::BindValue::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for oraclemcp_driver_cx_protocol::thin::BindValue
+#[non_exhaustive] pub enum oraclemcp_driver_cx_protocol::thin::DbTimeZone
+pub oraclemcp_driver_cx_protocol::thin::DbTimeZone::Fixed
+pub oraclemcp_driver_cx_protocol::thin::DbTimeZone::Fixed::offset_minutes: i32
+pub oraclemcp_driver_cx_protocol::thin::DbTimeZone::NamedRegion(core::option::Option<oraclemcp_driver_cx_protocol::thin::OracleTimeZoneRegion>)
+pub oraclemcp_driver_cx_protocol::thin::DbTimeZone::NotReported
+pub oraclemcp_driver_cx_protocol::thin::DbTimeZone::OtherContainer
+impl oraclemcp_driver_cx_protocol::thin::DbTimeZone
+pub const oraclemcp_driver_cx_protocol::thin::DbTimeZone::UTC: Self
+pub fn oraclemcp_driver_cx_protocol::thin::DbTimeZone::from_dbtimezone(&str) -> core::option::Option<Self>
+pub fn oraclemcp_driver_cx_protocol::thin::DbTimeZone::offset_minutes(self) -> oraclemcp_driver_cx_protocol::Result<i32>
+impl core::clone::Clone for oraclemcp_driver_cx_protocol::thin::DbTimeZone
+pub fn oraclemcp_driver_cx_protocol::thin::DbTimeZone::clone(&self) -> oraclemcp_driver_cx_protocol::thin::DbTimeZone
+impl core::cmp::Eq for oraclemcp_driver_cx_protocol::thin::DbTimeZone
+impl core::cmp::PartialEq for oraclemcp_driver_cx_protocol::thin::DbTimeZone
+pub fn oraclemcp_driver_cx_protocol::thin::DbTimeZone::eq(&self, &oraclemcp_driver_cx_protocol::thin::DbTimeZone) -> bool
+impl core::fmt::Debug for oraclemcp_driver_cx_protocol::thin::DbTimeZone
+pub fn oraclemcp_driver_cx_protocol::thin::DbTimeZone::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for oraclemcp_driver_cx_protocol::thin::DbTimeZone
+impl core::marker::StructuralPartialEq for oraclemcp_driver_cx_protocol::thin::DbTimeZone
 pub enum oraclemcp_driver_cx_protocol::thin::NotificationRecord
 pub oraclemcp_driver_cx_protocol::thin::NotificationRecord::Message
 pub oraclemcp_driver_cx_protocol::thin::NotificationRecord::Message::end_of_response: bool
@@ -912,7 +931,9 @@ impl core::fmt::Debug for oraclemcp_driver_cx_protocol::thin::AcceptInfo
 pub fn oraclemcp_driver_cx_protocol::thin::AcceptInfo::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for oraclemcp_driver_cx_protocol::thin::AcceptInfo
 pub struct oraclemcp_driver_cx_protocol::thin::AuthResponse
+pub oraclemcp_driver_cx_protocol::thin::AuthResponse::announces_db_time_zone: bool
 pub oraclemcp_driver_cx_protocol::thin::AuthResponse::capabilities: core::option::Option<oraclemcp_driver_cx_protocol::thin::ClientCapabilities>
+pub oraclemcp_driver_cx_protocol::thin::AuthResponse::db_time_zone: core::option::Option<oraclemcp_driver_cx_protocol::thin::DbTimeZone>
 pub oraclemcp_driver_cx_protocol::thin::AuthResponse::session_data: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
 pub oraclemcp_driver_cx_protocol::thin::AuthResponse::verifier_type: core::option::Option<u32>
 impl core::clone::Clone for oraclemcp_driver_cx_protocol::thin::AuthResponse
@@ -957,6 +978,7 @@ impl core::marker::Copy for oraclemcp_driver_cx_protocol::thin::BindTypeInfo
 impl core::marker::StructuralPartialEq for oraclemcp_driver_cx_protocol::thin::BindTypeInfo
 pub struct oraclemcp_driver_cx_protocol::thin::BorrowedFetchResult
 pub oraclemcp_driver_cx_protocol::thin::BorrowedFetchResult::batch: oraclemcp_driver_cx_protocol::thin::BorrowedRowBatch
+pub oraclemcp_driver_cx_protocol::thin::BorrowedFetchResult::container_db_id: core::option::Option<u32>
 pub oraclemcp_driver_cx_protocol::thin::BorrowedFetchResult::cursor_id: u32
 pub oraclemcp_driver_cx_protocol::thin::BorrowedFetchResult::more_rows: bool
 pub oraclemcp_driver_cx_protocol::thin::BorrowedFetchResult::row_count: u64
@@ -976,6 +998,7 @@ impl core::fmt::Debug for oraclemcp_driver_cx_protocol::thin::BorrowedRowBatch
 pub fn oraclemcp_driver_cx_protocol::thin::BorrowedRowBatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct oraclemcp_driver_cx_protocol::thin::ClientCapabilities
 pub oraclemcp_driver_cx_protocol::thin::ClientCapabilities::charset_id: u16
+pub oraclemcp_driver_cx_protocol::thin::ClientCapabilities::db_time_zone: oraclemcp_driver_cx_protocol::thin::DbTimeZone
 pub oraclemcp_driver_cx_protocol::thin::ClientCapabilities::max_string_size: u32
 pub oraclemcp_driver_cx_protocol::thin::ClientCapabilities::ttc_field_version: u8
 impl core::clone::Clone for oraclemcp_driver_cx_protocol::thin::ClientCapabilities
@@ -1074,6 +1097,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::arraydmlrowcounts(&se
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::batcherrors(&self) -> bool
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::cache_statement(&self) -> bool
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::cursor_id(&self) -> u32
+pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::db_time_zone(&self) -> oraclemcp_driver_cx_protocol::thin::DbTimeZone
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::fetch_orientation(&self) -> u32
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::fetch_pos(&self) -> u32
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::max_string_size(&self) -> u32
@@ -1088,6 +1112,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::with_arraydmlrowcount
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::with_batcherrors(self, bool) -> Self
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::with_cache_statement(self, bool) -> Self
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::with_cursor_id(self, u32) -> Self
+pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::with_db_time_zone(self, oraclemcp_driver_cx_protocol::thin::DbTimeZone) -> Self
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::with_fetch_orientation(self, u32) -> Self
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::with_fetch_pos(self, u32) -> Self
 pub fn oraclemcp_driver_cx_protocol::thin::ExecuteOptions::with_max_string_size(self, u32) -> Self
@@ -1200,6 +1225,7 @@ impl core::fmt::Debug for oraclemcp_driver_cx_protocol::thin::NotificationMessag
 pub fn oraclemcp_driver_cx_protocol::thin::NotificationMessage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for oraclemcp_driver_cx_protocol::thin::NotificationMessage
 pub struct oraclemcp_driver_cx_protocol::thin::ObjectValue
+pub oraclemcp_driver_cx_protocol::thin::ObjectValue::db_time_zone: oraclemcp_driver_cx_protocol::thin::DbTimeZone
 pub oraclemcp_driver_cx_protocol::thin::ObjectValue::packed_data: alloc::vec::Vec<u8>
 pub oraclemcp_driver_cx_protocol::thin::ObjectValue::schema: core::option::Option<alloc::string::String>
 pub oraclemcp_driver_cx_protocol::thin::ObjectValue::type_name: core::option::Option<alloc::string::String>
@@ -1229,6 +1255,7 @@ pub oraclemcp_driver_cx_protocol::thin::QueryResult::array_dml_row_counts: core:
 pub oraclemcp_driver_cx_protocol::thin::QueryResult::batch_errors: alloc::vec::Vec<oraclemcp_driver_cx_protocol::thin::BatchServerError>
 pub oraclemcp_driver_cx_protocol::thin::QueryResult::columns: alloc::vec::Vec<oraclemcp_driver_cx_protocol::thin::ColumnMetadata>
 pub oraclemcp_driver_cx_protocol::thin::QueryResult::compilation_error_warning: bool
+pub oraclemcp_driver_cx_protocol::thin::QueryResult::container_db_id: core::option::Option<u32>
 pub oraclemcp_driver_cx_protocol::thin::QueryResult::cursor_id: u32
 pub oraclemcp_driver_cx_protocol::thin::QueryResult::implicit_resultsets: core::option::Option<alloc::vec::Vec<oraclemcp_driver_cx_protocol::thin::QueryValue>>
 pub oraclemcp_driver_cx_protocol::thin::QueryResult::last_rowid: core::option::Option<alloc::string::String>
@@ -1487,7 +1514,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::build_begin_pipeline_piggyback(u8, u6
 pub fn oraclemcp_driver_cx_protocol::thin::build_change_password_payload_with_seq(&str, &str, &str, u8, u8) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
 pub fn oraclemcp_driver_cx_protocol::thin::build_close_cursors_piggyback(&[u32], u8, u8) -> alloc::vec::Vec<u8>
 pub fn oraclemcp_driver_cx_protocol::thin::build_connect_packet_payload(&str, u16) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
-pub fn oraclemcp_driver_cx_protocol::thin::build_data_types_payload() -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
+pub fn oraclemcp_driver_cx_protocol::thin::build_data_types_payload(bool) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
 pub fn oraclemcp_driver_cx_protocol::thin::build_define_fetch_payload_with_seq(u32, u32, u8, &[oraclemcp_driver_cx_protocol::thin::ColumnMetadata], u8) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
 pub fn oraclemcp_driver_cx_protocol::thin::build_end_pipeline_payload_with_seq(u8) -> alloc::vec::Vec<u8>
 pub fn oraclemcp_driver_cx_protocol::thin::build_execute_payload_with_bind_rows_and_options_with_seq(&str, u32, u8, bool, &[alloc::vec::Vec<oraclemcp_driver_cx_protocol::thin::BindValue>], oraclemcp_driver_cx_protocol::thin::ExecuteOptions, u8) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
@@ -1528,6 +1555,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::collection_flags_for(bool) -> u8
 pub fn oraclemcp_driver_cx_protocol::thin::column_metadata_is_xmltype(&oraclemcp_driver_cx_protocol::thin::ColumnMetadata) -> bool
 pub fn oraclemcp_driver_cx_protocol::thin::connect_data_fits_inline(&str) -> bool
 pub fn oraclemcp_driver_cx_protocol::thin::cursor_bind_template() -> oraclemcp_driver_cx_protocol::thin::BindValue
+pub fn oraclemcp_driver_cx_protocol::thin::data_types_response_without_time_zone_is_complete(&[u8], oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<bool>
 pub fn oraclemcp_driver_cx_protocol::thin::dbobject_attr_max_size(&str, core::option::Option<u32>) -> u32
 pub fn oraclemcp_driver_cx_protocol::thin::dbobject_attr_precision_scale(&str, core::option::Option<i8>, core::option::Option<i8>) -> (i8, i8)
 pub fn oraclemcp_driver_cx_protocol::thin::dbobject_attr_public_precision_scale(&str, core::option::Option<i8>, core::option::Option<i8>) -> (i8, i8)
@@ -1543,6 +1571,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::decode_lob_text(&[u8], u8, core::opti
 pub fn oraclemcp_driver_cx_protocol::thin::decode_number_text_into(&[u8], &mut alloc::vec::Vec<u8>, &mut alloc::string::String) -> oraclemcp_driver_cx_protocol::Result<bool>
 pub fn oraclemcp_driver_cx_protocol::thin::decode_number_value(&[u8]) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::QueryValue>
 pub fn oraclemcp_driver_cx_protocol::thin::decode_sessionless_txn_state(&[u8]) -> oraclemcp_driver_cx_protocol::Result<core::option::Option<oraclemcp_driver_cx_protocol::thin::SessionlessTxnState>>
+pub fn oraclemcp_driver_cx_protocol::thin::decode_timestamp_ltz_value(&[u8], oraclemcp_driver_cx_protocol::thin::DbTimeZone) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::QueryValue>
 pub fn oraclemcp_driver_cx_protocol::thin::define_metadata_from_bind(&oraclemcp_driver_cx_protocol::thin::ColumnMetadata, &oraclemcp_driver_cx_protocol::thin::BindValue) -> oraclemcp_driver_cx_protocol::thin::ColumnMetadata
 pub fn oraclemcp_driver_cx_protocol::thin::encode_lob_text(&str, u8, core::option::Option<&[u8]>) -> alloc::vec::Vec<u8>
 pub fn oraclemcp_driver_cx_protocol::thin::encode_number_text(&str) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
@@ -1554,10 +1583,11 @@ pub fn oraclemcp_driver_cx_protocol::thin::image_write_value_bytes(&mut alloc::v
 pub fn oraclemcp_driver_cx_protocol::thin::is_cursor_bind_template(&oraclemcp_driver_cx_protocol::thin::BindValue) -> bool
 pub fn oraclemcp_driver_cx_protocol::thin::lob_locator_is_temporary(&[u8]) -> bool
 pub fn oraclemcp_driver_cx_protocol::thin::output_bind(oraclemcp_driver_cx_protocol::thin::BindValue) -> oraclemcp_driver_cx_protocol::thin::BindValue
-pub fn oraclemcp_driver_cx_protocol::thin::pack_bindvalue_into_image(&mut alloc::vec::Vec<u8>, &oraclemcp_driver_cx_protocol::thin::BindValue, u8) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::thin::pack_bindvalue_into_image(&mut alloc::vec::Vec<u8>, &oraclemcp_driver_cx_protocol::thin::BindValue, u8, oraclemcp_driver_cx_protocol::thin::DbTimeZone) -> oraclemcp_driver_cx_protocol::Result<()>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_accept_payload(&[u8]) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::AcceptInfo>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_auth_response(&[u8]) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::AuthResponse>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_auth_response_with_limits(&[u8], oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::AuthResponse>
+pub fn oraclemcp_driver_cx_protocol::thin::parse_data_types_response_without_time_zone(&[u8], oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::AuthResponse>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_define_fetch_response_borrowed_with_limits(&[u8], oraclemcp_driver_cx_protocol::thin::ClientCapabilities, &[oraclemcp_driver_cx_protocol::thin::ColumnMetadata], core::option::Option<&[core::option::Option<oraclemcp_driver_cx_protocol::thin::QueryValue>]>, oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::BorrowedFetchResult>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_define_fetch_response_with_context_and_limits(&[u8], oraclemcp_driver_cx_protocol::thin::ClientCapabilities, &[oraclemcp_driver_cx_protocol::thin::ColumnMetadata], core::option::Option<&[core::option::Option<oraclemcp_driver_cx_protocol::thin::QueryValue>]>, oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::QueryResult>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_fetch_response_with_context(&[u8], oraclemcp_driver_cx_protocol::thin::ClientCapabilities, &[oraclemcp_driver_cx_protocol::thin::ColumnMetadata], core::option::Option<&[core::option::Option<oraclemcp_driver_cx_protocol::thin::QueryValue>]>) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::QueryResult>
@@ -1922,6 +1952,8 @@ pub oraclemcp_driver_cx_protocol::ProtocolError::InvalidPacketLength::minimum: u
 pub oraclemcp_driver_cx_protocol::ProtocolError::InvalidServerResponse
 pub oraclemcp_driver_cx_protocol::ProtocolError::MissingAuthParameter
 pub oraclemcp_driver_cx_protocol::ProtocolError::MissingAuthParameter::key: &'static str
+pub oraclemcp_driver_cx_protocol::ProtocolError::NamedDbTimeZone
+pub oraclemcp_driver_cx_protocol::ProtocolError::NamedDbTimeZone::region: &'static str
 pub oraclemcp_driver_cx_protocol::ProtocolError::NotImplemented(&'static str)
 pub oraclemcp_driver_cx_protocol::ProtocolError::NullsNotAllowed
 pub oraclemcp_driver_cx_protocol::ProtocolError::NullsNotAllowed::column_name: alloc::string::String
@@ -1943,6 +1975,8 @@ pub oraclemcp_driver_cx_protocol::ProtocolError::ServerErrorWithRowCount::row_co
 pub oraclemcp_driver_cx_protocol::ProtocolError::TruncatedHeader
 pub oraclemcp_driver_cx_protocol::ProtocolError::TruncatedHeader::got: usize
 pub oraclemcp_driver_cx_protocol::ProtocolError::TtcDecode(&'static str)
+pub oraclemcp_driver_cx_protocol::ProtocolError::UnknownDbTimeZone
+pub oraclemcp_driver_cx_protocol::ProtocolError::UnknownDbTimeZone::reason: &'static str
 pub oraclemcp_driver_cx_protocol::ProtocolError::UnknownMessageType
 pub oraclemcp_driver_cx_protocol::ProtocolError::UnknownMessageType::message_type: u8
 pub oraclemcp_driver_cx_protocol::ProtocolError::UnknownMessageType::position: usize
@@ -1996,6 +2030,7 @@ impl core::marker::StructuralPartialEq for oraclemcp_driver_cx_protocol::Resourc
 pub struct oraclemcp_driver_cx_protocol::ServerErrorDetails
 pub oraclemcp_driver_cx_protocol::ServerErrorDetails::array_dml_row_counts: core::option::Option<alloc::vec::Vec<u64>>
 pub oraclemcp_driver_cx_protocol::ServerErrorDetails::code: u32
+pub oraclemcp_driver_cx_protocol::ServerErrorDetails::container_db_id: core::option::Option<u32>
 pub oraclemcp_driver_cx_protocol::ServerErrorDetails::cursor_id: u32
 pub oraclemcp_driver_cx_protocol::ServerErrorDetails::message: alloc::string::String
 pub oraclemcp_driver_cx_protocol::ServerErrorDetails::pos: i32
