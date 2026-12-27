@@ -39,7 +39,7 @@
 #           --features "$MATRIX_FULL_FEATURES" (soda,arrow). xe11:
 #           structured-refusal assertion. The free23 lane also runs the
 #           ignored ALL_TYPE_ATTRS TSTZ descriptor probe. This is the standing
-#           release gate (see scripts/release_matrix_gate.sh).
+#           release gate (.github/workflows/version-matrix.yml).
 #   truth   statement-suite ground-truth differential (bead
 #           rust-oracledb-rwoh): runs the IDENTICAL statement corpus through
 #           the Rust driver (examples/statement_ground_truth.rs) AND

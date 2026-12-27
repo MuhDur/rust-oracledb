@@ -23,47 +23,37 @@ continues to signal that the public API may evolve before `1.0`.
 
 All three published crates use the workspace release version.
 
-## Mandatory pre-tag live-matrix check
+## Releasing
 
-Before creating any release tag, the candidate must be the current `main` SHA
-and must already have every Required check-run, including the four live Oracle
-version-matrix lanes. A tag push does not trigger those lanes: the matrix is
-intentionally limited to path-filtered pushes to `main`, so a CHANGELOG-only or
-version-hygiene candidate otherwise reaches the release workflow with no
-exact-SHA live evidence.
-
-Run this from a clean checkout at the intended `main` candidate, replacing the
-example tag with the workspace version:
+The version bump goes to `main` like any other commit. It changes `Cargo.toml`,
+so it starts both workflows a release relies on: `ci.yml` and
+`version-matrix.yml` (the live Oracle lanes). Then tag that commit:
 
 ```bash
-candidate_sha="$(git rev-parse HEAD)"
-RELEASE_TAG=vX.Y.Z bash scripts/release_preflight.sh --pre-tag
-```
-
-If it reports `E_PRETAG_LIVE_MATRIX_MISSING`, dispatch the existing live matrix
-on `main`, wait for all four lanes, and rerun the pre-tag check. The final
-taxonomy command must report `ci_green: true` for the same SHA before the tag is
-created:
-
-```bash
-gh workflow run version-matrix.yml --ref main
-run_id="$(gh run list --workflow version-matrix.yml --commit "$candidate_sha" --limit 1 --json databaseId --jq '.[0].databaseId')"
-test -n "$run_id"
-gh run watch "$run_id" --exit-status
-python3 scripts/ci_taxonomy.py --status "$candidate_sha"
-RELEASE_TAG=vX.Y.Z bash scripts/release_preflight.sh --pre-tag
-```
-
-Only after the last command passes may the operator create and push the exact
-candidate tag:
-
-```bash
-git tag vX.Y.Z "$candidate_sha"
+git push origin main
+git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-This is an early, fail-closed process gate; it does not weaken the tag workflow's
-own exact-SHA evidence validation, which remains the final publish backstop.
+`release.yml` checks the metadata, waits up to 45 minutes until both workflows
+are green for exactly the tagged commit, and then builds and publishes. It fails
+before publishing anything when one of them is red or never ran. To ask first,
+without a tag:
+
+```bash
+RELEASE_TAG=vX.Y.Z RELEASE_WAIT_MINUTES=45 bash scripts/release_preflight.sh --pre-tag
+```
+
+A commit that changes neither the crates nor the Cargo files does not start the
+version matrix. After tagging such a commit, start it by hand on the tag. A run
+on `main` counts only while `main` still points at the tagged commit.
+
+```bash
+gh workflow run version-matrix.yml --ref vX.Y.Z
+```
+
+If a run failed for a temporary reason (network, runner), repeat it with
+`gh run rerun RUN_ID --failed`, then repeat the release run the same way. The tag stays where it is.
 
 ## Crates and the publish dependency graph
 
@@ -125,8 +115,8 @@ cargo package --list -p oraclemcp-driver-cx
 cargo publish -p oraclemcp-driver-cx-protocol --locked --all-features
 cargo publish -p oraclemcp-driver-cx-derive --locked --all-features
 
-# 3. Only now can the main registry package resolve. Dry-run it before upload.
-cargo publish --dry-run -p oraclemcp-driver-cx --locked --all-features
+# 3. Only now can the main registry package resolve. cargo builds the packed
+#    crate first and uploads only when that build succeeds.
 cargo publish -p oraclemcp-driver-cx --locked --all-features
 ```
 
@@ -199,7 +189,8 @@ crate can receive a green package/dry-run result. Task
 `rust-oracledb-cx-driver-handover-wgwq.4` therefore publishes the two leaves,
 waits for index visibility, re-runs the main package qualification, and only
 then publishes `oraclemcp-driver-cx`. The tag workflow enforces this order in
-`scripts/publish_crates.sh`; a failed main dry-run stops before the main upload.
+`scripts/publish_crates.sh`; `cargo publish` builds the packed main crate first,
+and a failed build stops before its upload.
 
 ## Pre-transition dry-run results (historical only)
 

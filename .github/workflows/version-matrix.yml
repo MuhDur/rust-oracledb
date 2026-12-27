@@ -1,4 +1,3 @@
-# tier: B
 name: Version matrix (live, multi-generation)
 
 # Standing multi-version live gate (bead rust-oracledb-pre23ai-connect-z47u.5):
@@ -16,17 +15,11 @@ name: Version matrix (live, multi-generation)
 #   xe21    gvenzl/oracle-xe:21-slim    classic handshake, 21c generation
 #   free23  gvenzl/oracle-free:23-slim  fast-auth / END_OF_RESPONSE era
 #
-# TRIGGER CHOICE (justification): push-to-main touching driver code + nightly +
-# on-demand, NOT per-PR. Each lane needs a multi-GB image pull plus minutes of
-# database bootstrap; four lanes on every PR would dwarf the PR feedback loop,
-# and this repo already deliberately keeps live-DB lanes off PRs for exactly
-# that reason (see live.yml, which runs the driver's own live tests against
-# 23ai nightly). A 23ai-only smoke per PR was considered and rejected on the
-# same grounds — the container bootstrap dominates, and every merge to main
-# gets the full matrix here immediately, so a regression cannot age more than
-# one merge. Release tags additionally consume immutable exact-SHA matrix
-# evidence emitted by the manual Release Qualification workflow; the tag gate
-# rejects a parent result instead of committing one into the candidate tree.
+# Runs on every push to main that changes the driver, not per PR: each lane pulls
+# a multi-GB image and boots a database. A release needs this workflow green for
+# the tagged commit (scripts/release_preflight.sh). A version bump changes
+# Cargo.toml and so starts it; after a later docs-only commit start it by hand
+# on the tag (main may have moved on): gh workflow run version-matrix.yml --ref vX.Y.Z
 
 on:
   push:
@@ -37,19 +30,20 @@ on:
       - "Cargo.lock"
       - "scripts/version_matrix.sh"
       - ".github/workflows/version-matrix.yml"
-  schedule:
-    - cron: "30 4 * * *" # 04:30 UTC nightly, after live.yml's 04:00 start
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   matrix-full:

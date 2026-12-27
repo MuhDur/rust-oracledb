@@ -134,19 +134,17 @@ refusal and each acceptance; CI can run it with your required local proofs.
   cargo fmt --all -- --check
   cargo clippy --workspace --exclude oracledb-pyshim --no-deps -- -D warnings
   cargo test --workspace --exclude oracledb-pyshim
-  cargo test -p oraclemcp-driver-cx --features cassette
+  cargo test -p oraclemcp-driver-cx --all-features
   cargo deny check
   ```
-  **Regenerate checked-in baselines in the same commit.** Before committing a
-  change that adds or renames tests, or adds, removes, or moves a `pub` item,
-  run `scripts/gen_baseline.sh` and commit every resulting `docs/baseline/`
-  change with the source change. CI treats baseline drift as a Required failure.
+  **Regenerate the public API snapshot in the same commit.** After adding,
+  removing or moving a public item, a crate feature or a dependency pin, run
+  `scripts/gen_baseline.sh` and commit the `docs/baseline/` change with the
+  source change; CI fails on drift. Adding tests needs no regeneration.
   To verify without modifying the checkout, run
   `ORACLEDB_BASELINE_DIR=<outside-checkout> scripts/gen_baseline.sh --check`.
-  Install the versioned early-warning hook in each clone with
-  `scripts/install_git_hooks.sh`; verify actual installation with
-  `scripts/install_git_hooks.sh --check`. The hook is convenience only: CI's
-  Required baseline drift gate remains the non-bypassable backstop.
+  `scripts/install_git_hooks.sh` installs a pre-push hook with the same check;
+  it runs only when `crates/` or a Cargo file changed.
   `oracledb-pyshim` is excluded from the local gates because it needs a Python
   toolchain and a live database; it is exercised by the conformance harness, not
   plain `cargo test`.
@@ -208,9 +206,9 @@ This driver's credibility rests on evidence, not claims. Preserve it:
   `.github/workflows/version-matrix.yml`). The 11g lane sits **below** the
   protocol floor (`TNS_VERSION_MIN_ACCEPTED = 315`; 11g negotiates 314) and its
   assertion is **inverted** — it passes only when the driver cleanly *refuses*
-  with the structured `UnsupportedVersion` error. A release cannot ship without a
-  green full-matrix artifact recorded for the release SHA
-  (`scripts/release_matrix_gate.sh` → `tests/artifacts/version_matrix/`).
+  with the structured `UnsupportedVersion` error. It runs on
+  every push to `main` that changes the driver, and a release needs it green
+  for the tagged commit.
 
 ## Workspace layout
 
@@ -253,8 +251,12 @@ leave the connection reusable (break-and-drain), never poisoned.
 The `vX.Y.Z` git tag is the source of truth (`.github/workflows/release.yml`):
 
 - The tag must match the workspace version and be contained in `origin/main`
-  (`scripts/release_preflight.sh`), and the release SHA must carry a green
-  version-matrix artifact.
+  (`scripts/release_preflight.sh`), and `ci.yml` and `version-matrix.yml` must be
+  green on GitHub for the tagged commit. The release waits up to 45 minutes for
+  runs still going, so `main` and the tag can be pushed together. No test runs a
+  second time and there is no separate qualification run.
+- Fuzzing, benchmarks, the feature powerset, macOS tests and the newest nightly
+  run weekly (`soak.yml`, `tsan.yml`) and do not gate a release.
 - On a non-pre-release tag the workspace publishes to crates.io in dependency
   order (`scripts/publish_crates.sh`, idempotent across retries), then the GitHub
   release is cut with the static binary attached. Pre-release tags (containing

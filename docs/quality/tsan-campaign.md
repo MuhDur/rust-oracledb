@@ -105,7 +105,7 @@ corpus.
   so a race living entirely inside a crypto primitive would be invisible here.
   The cancel / pool / stream machinery this campaign targets is plain Rust
   `std::sync` + thread code, which `-Zbuild-std` instruments fully.
-- **CI runs the offline half only.** The `.github/workflows/tsan.yml` nightly /
+- **CI runs the offline half only.** The `.github/workflows/tsan.yml` weekly /
   manual lane runs the deterministic offline instrumented suite (no database
   dependency, no flakiness). The live half is run from the same script locally or
   on the live lane by exporting `PYO_TEST_*`; it was run green for this report on

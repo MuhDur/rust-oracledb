@@ -6,16 +6,12 @@ not a machine-independent performance claim. The check script
 microbench is more than `2.0x` slower than the committed reference in
 `docs/baseline/perf_regression_reference.json`.
 
-The gate is suitable for soak / release-qualification evidence, not required PR
-CI, because Criterion timings still vary by runner. The selected benches avoid
+The gate runs in the weekly `soak.yml`, not on every commit, because Criterion
+timings still vary by runner. The selected benches avoid
 Oracle and live sockets: scalar codecs, LOB text decode, vector image decode,
 typed conversion, bind metadata / execute payload construction, large
 multi-packet response reassembly, cassette framing, and the single-packet
 response passthrough.
-
-The CI gate is wired through `.github/workflows/_quality.yml` for the `soak` and
-`release-qualification` profiles. It intentionally stays out of the `required`
-profile so ordinary PRs are not failed by noisy runner timing.
 
 ## Baseline Capture
 

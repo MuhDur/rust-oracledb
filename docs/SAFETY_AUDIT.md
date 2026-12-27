@@ -302,7 +302,7 @@ Added during the pre-1.0 hardening pass. §1–§8 above audit `unsafe`/UB; this
 section records the **panic-safety** posture (no untrusted server input may
 panic the driver) and two deliberate lint decisions. It also supersedes the
 stale parts of §5: a workspace `deny.toml` now exists and `cargo deny check` is
-exit-0 clean and wired into CI (`ci.yml`, `_quality.yml`, `release.yml`).
+exit-0 clean and wired into CI (`ci.yml`, weekly in `soak.yml`).
 
 ### Active panic-relevant lint gates
 

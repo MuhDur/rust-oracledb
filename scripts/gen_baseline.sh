@@ -94,29 +94,11 @@ baseline_relpath() {
   esac
 }
 
-workflow_env() {
-  local key="$1"
-  local workflow="$ROOT/.github/workflows/_quality.yml"
-  [ -f "$workflow" ] || return 0
-  awk -F ':' -v key="$key" '
-    $1 ~ "^[[:space:]]*" key "$" {
-      value = $2
-      sub(/^[[:space:]]*/, "", value)
-      gsub(/^"|"$/, "", value)
-      print value
-      exit
-    }
-  ' "$workflow"
-}
-
-need awk
 need cargo
 need diff
 need git
 need jq
 need python3
-need rg
-need rustc
 
 mkdir -p "$OUT"
 mkdir -p "$OUT/public_api"
@@ -155,39 +137,6 @@ documented exception; an unexpected missing twin fails generation.
 EOF
 
 {
-  printf 'key\tvalue\n'
-  printf 'source_commit\t%s\n' "$source_commit"
-  printf 'workspace_version\t%s\n' "$(jq -r '.packages | map(.version) | unique | join(",")' <<<"$metadata")"
-  printf 'cargo\t%s\n' "$(cargo -V)"
-  printf 'rustc\t%s\n' "$(rustc -V)"
-  printf 'rustc_host\t%s\n' "$(rustc -vV | awk -F ': ' '$1 == "host" {print $2}')"
-  if [ -f "$ROOT/rust-toolchain.toml" ]; then
-    printf 'rust_toolchain_file\t%s\n' "$(tr '\n' ' ' < "$ROOT/rust-toolchain.toml" | awk '{$1=$1; print}')"
-  fi
-  for key in CARGO_PUBLIC_API_VERSION CARGO_HACK_VERSION CARGO_SEMVER_CHECKS_VERSION; do
-    value="$(workflow_env "$key")"
-    if [ -n "$value" ]; then
-      printf 'workflow_%s\t%s\n' "$(tr '[:upper:]' '[:lower:]' <<<"$key")" "$value"
-    fi
-  done
-} > "$OUT/version_pins.tsv"
-
-{
-  printf 'package\tversion\tpublish\tmanifest_path\n'
-  jq -r --arg root "$ROOT/" '
-    .packages
-    | sort_by(.name)[]
-    | [
-        .name,
-        .version,
-        (.publish // [] | if type == "array" then join(",") else tostring end),
-        (.manifest_path | sub($root; ""))
-      ]
-    | @tsv
-  ' <<<"$metadata"
-} > "$OUT/workspace_packages.tsv"
-
-{
   printf 'package\tfeature\tmembers\n'
   jq -r '
     .packages
@@ -202,20 +151,6 @@ EOF
     | @tsv
   ' <<<"$metadata"
 } > "$OUT/feature_matrix.tsv"
-
-{
-  printf 'profile\tcommand\n'
-  printf 'minimal\tcargo check -p oraclemcp-driver-cx --locked --no-default-features\n'
-  printf 'default\tcargo check -p oraclemcp-driver-cx --locked\n'
-  printf 'all-features\tcargo check -p oraclemcp-driver-cx --locked --all-features\n'
-  printf 'integration-matrix-check\tcargo hack check -p oraclemcp-driver-cx --locked --feature-powerset --depth 1 --include-features chrono,uuid,serde_json,rust_decimal,arrow,soda\n'
-  printf 'integration-matrix-lib-test\tcargo hack test -p oraclemcp-driver-cx --locked --lib --feature-powerset --depth 1 --include-features chrono,uuid,serde_json,rust_decimal,arrow,soda\n'
-  printf 'derive-trybuild\tcargo test -p oraclemcp-driver-cx --test derive_trybuild\n'
-  printf 'semver-advisory-protocol\tcargo semver-checks check-release -p oraclemcp-driver-cx-protocol\n'
-  printf 'semver-advisory-driver\tcargo semver-checks check-release -p oraclemcp-driver-cx\n'
-  printf 'protocol-stable\tcargo +stable test -p oraclemcp-driver-cx-protocol\n'
-  printf 'fuzz-build\tcargo fuzz build --target x86_64-unknown-linux-gnu (cwd crates/oracledb-protocol)\n'
-} > "$OUT/supported_profiles.tsv"
 
 run_public_api() {
   local profile="$1"
@@ -279,80 +214,6 @@ else
     printf 'unavailable\tall\tall\tall\tall\tunavailable\tcargo-public-api snapshot unavailable\n'
   } > "$OUT/async_blocking_coverage.tsv"
 fi
-
-{
-  printf 'target\tpath\n'
-  if [ -f "$ROOT/crates/oracledb-protocol/fuzz/Cargo.toml" ]; then
-    cargo metadata \
-      --manifest-path "$ROOT/crates/oracledb-protocol/fuzz/Cargo.toml" \
-      --format-version 1 \
-      --no-deps |
-      jq -r --arg root "$ROOT/" '
-        .packages[0].targets
-        | sort_by(.name)[]
-        | select(.kind | index("bin"))
-        | [.name, (.src_path | sub($root; ""))]
-        | @tsv
-      '
-  fi
-} > "$OUT/fuzz_targets.tsv"
-
-{
-  printf 'path\ttest_markers\n'
-  rg --files "$ROOT/crates" |
-    sort |
-    while IFS= read -r path; do
-      case "$path" in
-        *.rs)
-          markers="$(
-            (rg -n '^[[:space:]]*#\[(tokio::)?test\]' "$path" 2>/dev/null || true) |
-              wc -l |
-              awk '{print $1}'
-          )"
-          case "$path" in
-            */tests/*|*_tests.rs|*test*.rs)
-              printf '%s\t%s\n' "$(relpath "$path")" "$markers"
-              ;;
-            *)
-              if [ "$markers" != "0" ]; then
-                printf '%s\t%s\n' "$(relpath "$path")" "$markers"
-              fi
-              ;;
-          esac
-          ;;
-      esac
-    done
-} > "$OUT/test_inventory.tsv"
-
-{
-  # Public-source drift is semantic, not positional.  Absolute line numbers
-  # made harmless layout changes fail the Required gate even though no public
-  # declaration had changed.
-  printf 'crate\tpath\titem\n'
-  for crate_dir in \
-    "$ROOT/crates/oracledb/src" \
-    "$ROOT/crates/oracledb-protocol/src" \
-    "$ROOT/crates/oracledb-derive/src"
-  do
-    crate="$(basename "$(dirname "$crate_dir")")"
-    rg -n \
-      --glob '*.rs' \
-      --glob '!**/tests/**' \
-      --glob '!**/fuzz/**' \
-      '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+(use|mod|struct|enum|trait|type|const|static|async[[:space:]]+fn|fn)[[:space:]]+' \
-      "$crate_dir" 2>/dev/null |
-      while IFS=: read -r path _line item; do
-        printf '%s\t%s\t%s\n' "$crate" "$(relpath "$path")" "$(awk '{$1=$1; print}' <<<"$item")"
-      done
-  done
-} | sort > "$OUT/public_source_items.tsv"
-
-{
-  printf 'crate\titems\n'
-  awk -F '\t' 'NR > 1 { counts[$1]++ } END { for (crate in counts) print crate "\t" counts[crate] }' \
-    "$OUT/public_source_items.tsv" |
-    sort
-} > "$OUT/public_source_counts.tsv"
 
 if [ "$CHECK" = true ]; then
   committed="$ROOT/docs/baseline"

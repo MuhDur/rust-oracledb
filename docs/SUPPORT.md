@@ -190,17 +190,15 @@ filesystem path stored in the error.
 
 ## 4. Platform targets
 
-CI runs entirely on `ubuntu-latest` and pins the project's nightly toolchain
-(`.github/workflows/ci.yml:29-49`; nightly is build-time-only — 1.0 ships a single
-static binary, so the nightly pin is invisible to consumers). There is no MSRV /
-stable lane for the `oraclemcp-driver-cx` driver crate (nightly-only, per the Driver Profiles
-note above).
+`ci.yml` tests every commit on Linux with the pinned nightly and compiles it with
+stable Rust on Linux and macOS. The macOS tests run weekly (`soak.yml`).
 
 | target triple | tier | citation |
 |---|---|---|
-| `x86_64-unknown-linux-gnu` | **Tier 1** — all CI build/test/clippy/fuzz jobs run here. | `.github/workflows/ci.yml:29,42,58,72,90,103,121`; fuzz pinned to gnu `:141` |
+| `x86_64-unknown-linux-gnu` | **Tier 1** — all CI build/test/clippy/fuzz jobs run here. | `.github/workflows/ci.yml`; fuzzing in `soak.yml` |
 | `x86_64-unknown-linux-musl` | **Tier 1 (release artifact)** — the published static `oraclemcp-driver-cx-smoke` binary is built fully-static for musl in the release workflow. | `.github/workflows/release.yml:69-105` |
-| Other targets (other Linux arches, macOS, Windows) | **Best-effort / untested.** The crate is portable pure-Rust (`#![forbid(unsafe_code)]` in `oraclemcp-driver-cx-protocol`) but no CI proves these; treat as unverified for 1.0. | **intended/unverified** — no workflow builds them |
+| macOS (Apple silicon) | **Compiled on every commit, tested weekly**, on stable Rust. | `.github/workflows/ci.yml`, `soak.yml` |
+| Other targets (other Linux arches, Windows) | **Best-effort / untested.** The crate is portable pure-Rust (`#![forbid(unsafe_code)]` in `oraclemcp-driver-cx-protocol`) but no CI proves these; treat as unverified for 1.0. | **intended/unverified** — no workflow builds them |
 
 ## 5. Authentication modes (and fail-closed guarantee)
 

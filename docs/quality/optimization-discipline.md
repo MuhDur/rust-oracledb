@@ -27,8 +27,7 @@ timing evidence alongside Criterion medians.
 
 ## CI Gate
 
-The performance regression gate runs in the `soak` and `release-qualification`
-profiles via `.github/workflows/_quality.yml`.
+The performance regression gate runs weekly in `.github/workflows/soak.yml`.
 
 The gate fails when a selected deterministic Criterion median is more than the
 committed `max_regression_ratio` slower than its reference median. At the time

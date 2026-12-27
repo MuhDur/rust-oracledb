@@ -1,14 +1,13 @@
-# tier: B
 name: TSan cancel-safety
 
 # ThreadSanitizer campaign over the async cancel / concurrency paths (K10 and the
 # cross-thread BREAK + recovery-drain machinery). Instrumented builds rebuild std
-# via -Zbuild-std and take a few minutes, so this is a gated nightly / manual lane
+# via -Zbuild-std and take a few minutes, so this is a weekly / manual lane
 # rather than a per-PR gate — the deterministic DPOR + pool concurrency tests in
 # the ordinary `cargo test` job already run on every PR.
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3 * * 0"
   workflow_dispatch:
 
 permissions:
@@ -38,7 +37,6 @@ jobs:
           toolchain: nightly-2026-05-11
           components: rust-src
           targets: x86_64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
       # The offline half needs no database: it covers the DPOR cancel/timeout
       # saturation, the multi-threaded async pool acquire/return/close/reap tests,
       # streaming-cancel-mid-stream reuse, and the OwnedRowStream drop path. The

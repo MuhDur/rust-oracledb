@@ -12,8 +12,7 @@ requires nightly Rust through `try_trait_v2` support. The nightly requirement is
 a build-time constraint for the Rust crate and is invisible to users of
 oraclemcp's single static binary.
 
-The Road-to-1.0 baseline records the active toolchain pin in
-`docs/baseline/version_pins.tsv`. CI and release jobs must use the same pin
+The active toolchain pin is in `rust-toolchain.toml`. CI and release jobs must use the same pin
 unless the pin is intentionally moved by the toolchain runbook.
 
 ## Decision

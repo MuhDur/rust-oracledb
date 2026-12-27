@@ -74,13 +74,10 @@ for crate in "${order[@]}"; do
     continue
   fi
 
-  if [ "$crate" = "oraclemcp-driver-cx" ]; then
-    echo "publish-crates: dry-running $crate $version against published siblings"
-    cargo publish --dry-run -p "$crate" --locked --all-features
-  fi
-
+  # cargo builds the packed crate with every feature, against the siblings just
+  # published, and uploads only when that build succeeds.
   echo "publish-crates: publishing $crate $version"
-  cargo publish -p "$crate" --locked
+  cargo publish -p "$crate" --locked --all-features
   wait_for_index "$crate"
 done
 

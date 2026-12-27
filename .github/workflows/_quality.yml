@@ -1,4 +1,4 @@
-# tier: A/B (reusable quality checks; each caller supplies the active profile)
+# Retired with its callers required.yml, canary.yml and release-qualification.yml.
 name: Reusable Quality
 
 # The original serial quality check name remains on a final compatibility job,
@@ -7,8 +7,7 @@ name: Reusable Quality
 # the final `quality` job runs under `always()` and fails unless every shard
 # succeeded. This keeps the established `required / quality
 # (required/required)` branch-protection name meaningful while adding parallel
-# diagnostic checks. scripts/verify_required_local.py validates this exact job
-# graph before deriving the local Required projection.
+# diagnostic checks.
 
 on:
   workflow_call:
@@ -483,39 +482,16 @@ jobs:
         with:
           shared-key: ${{ inputs.profile == 'release-qualification' && 'release-qualification' || '' }}
 
-      # The versioned pre-push-hook fixture invokes gen_baseline.sh, which uses
-      # ripgrep. Install its declared prerequisite before executing that fixture.
       - name: Install baseline tools
         id: baseline_tools
         continue-on-error: ${{ inputs.mode == 'prep' }}
         run: sudo apt-get update && sudo apt-get install -y ripgrep
 
-      # MUST precede "Verify checked entry traces": that step runs
-      # test_baseline_pre_push_guard.sh, whose fixture regenerates the baseline
-      # and needs cargo-public-api to reproduce the committed public-api +
-      # async/blocking-coverage rows. Installed after, the guard fell back to the
-      # "unavailable" form (1 row) and mismatched the committed baseline (75
-      # rows). It only passed on profiles whose Swatinem cache happened to be warm
-      # with the tool; the release-qualification profile's dedicated cache key is
-      # cold, so it failed deterministically. Install first, depend on no cache.
       - name: Install cargo-public-api
         id: cargo_public_api
         if: ${{ inputs.profile != 'canary' }}
         continue-on-error: ${{ inputs.mode == 'prep' }}
         run: cargo install cargo-public-api --version "$CARGO_PUBLIC_API_VERSION" --locked
-
-      - name: Verify checked entry traces and release/evidence contracts
-        id: evidence_contracts
-        continue-on-error: ${{ inputs.mode == 'prep' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash scripts/check_evidence_contract.sh
-          bash scripts/check_entry_trace_contract.sh --self-test
-          bash scripts/check_release_surface_versions.sh
-          bash scripts/check_ci_taxonomy.sh
-          bash scripts/check_bead_close_evidence.sh
-          bash scripts/test_baseline_pre_push_guard.sh
 
       - name: Baseline drift check
         id: baseline_drift
@@ -578,12 +554,6 @@ jobs:
         continue-on-error: ${{ inputs.mode == 'prep' }}
         run: bash scripts/extract_reference_gates.sh --check-coverage
 
-      - name: Provenance artifacts drift check (SBOM + dep/action inventory)
-        id: provenance
-        if: ${{ inputs.profile != 'canary' }}
-        continue-on-error: ${{ inputs.mode == 'prep' }}
-        run: bash scripts/gen_sbom.sh --check
-
       - name: Record prep outcomes
         if: ${{ always() && inputs.mode == 'prep' }}
         shell: bash
@@ -595,7 +565,6 @@ jobs:
           {
             printf 'contracts\tInstall baseline tools\t%s\n' '${{ steps.baseline_tools.outcome }}'
             printf 'contracts\tInstall cargo-public-api\t%s\n' '${{ steps.cargo_public_api.outcome }}'
-            printf 'contracts\tVerify checked entry traces and release/evidence contracts\t%s\n' '${{ steps.evidence_contracts.outcome }}'
             printf 'contracts\tBaseline drift check\t%s\n' '${{ steps.baseline_drift.outcome }}'
             printf 'contracts\tAPI ledger coverage\t%s\n' '${{ steps.api_ledger.outcome }}'
             printf 'contracts\tSingle public path per type\t%s\n' '${{ steps.single_path.outcome }}'
@@ -605,7 +574,6 @@ jobs:
             printf 'contracts\tPin clean-room reference checkout\t%s\n' '${{ steps.pin_reference.outcome }}'
             printf 'contracts\tReference version-gate parity coverage\t%s\n' '${{ steps.reference_gates.outcome }}'
             printf 'contracts\tReference version-gate boundary-test coverage\t%s\n' '${{ steps.reference_coverage.outcome }}'
-            printf 'contracts\tProvenance artifacts drift check (SBOM + dep/action inventory)\t%s\n' '${{ steps.provenance.outcome }}'
           } > "$RESULTS_DIR/contracts.tsv"
 
       - name: Upload prep outcomes
@@ -670,11 +638,6 @@ jobs:
         continue-on-error: ${{ inputs.mode == 'prep' }}
         run: bash scripts/release_preflight.sh
 
-      - name: Inter-crate version-pin guard test
-        id: version_pin_guard
-        continue-on-error: ${{ inputs.mode == 'prep' }}
-        run: bash scripts/test_release_preflight_pins.sh
-
       - name: Record prep outcomes
         if: ${{ always() && inputs.mode == 'prep' }}
         shell: bash
@@ -687,7 +650,6 @@ jobs:
             printf 'features\tInstall cargo-hack\t%s\n' '${{ steps.cargo_hack.outcome }}'
             printf 'features\tFeature profile matrix\t%s\n' '${{ steps.feature_matrix.outcome }}'
             printf 'features\tValidate release metadata\t%s\n' '${{ steps.release_metadata.outcome }}'
-            printf 'features\tInter-crate version-pin guard test\t%s\n' '${{ steps.version_pin_guard.outcome }}'
           } > "$RESULTS_DIR/features.tsv"
 
       - name: Upload prep outcomes

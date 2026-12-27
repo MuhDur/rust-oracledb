@@ -1,16 +1,14 @@
-# tier: B
-name: Soak
+name: Weekly deep checks
 
+# Slow checks and checks that change without a commit (new nightly, new
+# advisories). Not part of the release decision. When a scheduled run fails,
+# GitHub mails the owner; no issue is opened.
+# No build cache here: these builds would push the caches of ci.yml out of the
+# 10 GB that GitHub keeps per repository.
 on:
   schedule:
     - cron: "43 4 * * 0"
-  workflow_dispatch:
-    inputs:
-      force_failure:
-        description: "Deliberately fail the manual soak run to verify reporter deduplication."
-        required: false
-        default: false
-        type: boolean
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -19,52 +17,122 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-jobs:
-  soak:
-    uses: ./.github/workflows/_quality.yml
-    with:
-      profile: soak
-      budget: soak
-      force_failure: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure || false }}
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_HACK_VERSION: "0.6.45"
 
-  report-soak-failure:
-    name: report soak failure
-    needs: soak
-    if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.soak.result != 'success' }}
+jobs:
+  fuzz:
+    name: fuzz every target
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      issues: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      PROFILE: soak
-      JOB_RESULT: ${{ needs.soak.result }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      SHA: ${{ github.sha }}
-      REF_NAME: ${{ github.ref_name }}
-      FINGERPRINT: road-quality-failure:soak:${{ github.ref_name }}
+    timeout-minutes: 90
     steps:
-      - name: Create or update failure issue
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: nightly-2026-05-11
+      - uses: taiki-e/install-action@b8cecb83565409bcc297b2df6e77f030b2a468d5 # v2
+        with:
+          tool: cargo-fuzz
+      # Pinned to the gnu target: cargo-fuzz defaults to musl, which breaks ASan.
+      - name: Fuzz each target for two minutes
+        working-directory: crates/oracledb-protocol
         shell: bash
         run: |
           set -euo pipefail
-          title="[CI] soak quality failure on ${REF_NAME}"
-          {
-            printf "<!-- %s -->\n\n" "$FINGERPRINT"
-            printf "Scheduled/manual soak quality evidence failed.\n\n"
-            printf -- "- Workflow: %s\n" "$GITHUB_WORKFLOW"
-            printf -- "- Profile: %s\n" "$PROFILE"
-            printf -- "- Result: %s\n" "$JOB_RESULT"
-            printf -- "- Ref: %s\n" "$REF_NAME"
-            printf -- "- Commit: %s\n" "$SHA"
-            printf -- "- Run: %s\n" "$RUN_URL"
-            printf -- "- Updated: %s\n" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-          } > body.md
-          query="repo:${GITHUB_REPOSITORY} is:issue is:open ${FINGERPRINT} in:body"
-          issue_number="$(gh api -X GET search/issues -f q="$query" --jq '.items[0].number // empty')"
-          if [[ -n "$issue_number" ]]; then
-            gh issue edit "$issue_number" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file body.md
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file body.md
+          python3 fuzz/scripts/check_targets_manifest.py check
+          cargo fuzz build --target x86_64-unknown-linux-gnu
+          failed=()
+          mapfile -t targets < <(python3 fuzz/scripts/check_targets_manifest.py list)
+          (( ${#targets[@]} > 0 ))
+          for target in "${targets[@]}"; do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- \
+              -max_total_time=120 -rss_limit_mb=2048 -timeout=10 || failed+=("$target")
+          done
+          if (( ${#failed[@]} > 0 )); then
+            echo "fuzzing failed: ${failed[*]}" >&2
+            exit 1
           fi
+
+  performance:
+    name: performance regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: nightly-2026-05-11
+      - run: bash scripts/check_perf_regression.sh
+
+  features:
+    name: each feature alone, static size, advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      INTEGRATION_FEATURES: chrono,uuid,serde_json,rust_decimal,arrow,soda
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: nightly-2026-05-11
+          targets: x86_64-unknown-linux-musl
+      - uses: taiki-e/install-action@b8cecb83565409bcc297b2df6e77f030b2a468d5 # v2
+        with:
+          tool: cargo-hack@${{ env.CARGO_HACK_VERSION }}
+      - run: cargo hack check -p oraclemcp-driver-cx --locked --feature-powerset --depth 1 --include-features "$INTEGRATION_FEATURES"
+      - run: cargo hack test -p oraclemcp-driver-cx --locked --lib --feature-powerset --depth 1 --include-features "$INTEGRATION_FEATURES"
+      - name: Size of the static binary
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          bash scripts/check_musl_size.sh
+      - uses: taiki-e/install-action@6385177bd1684e175e09301c9ee3ae18c14a367e # cargo-deny
+        if: ${{ !cancelled() }}
+      - run: cargo deny check
+        if: ${{ !cancelled() }}
+
+  macos:
+    name: tests (macOS, stable Rust)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: stable
+      # trybuild builds its fixtures offline and needs every locked dependency.
+      - run: cargo +stable fetch --locked
+      - run: cargo +stable test --workspace --exclude oracledb-pyshim --locked
+
+  # Early warning for the pinned nightly; docs/TOOLCHAIN.md says what to do.
+  nightly:
+    name: tests (Linux, newest nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: nightly
+          components: clippy
+      - run: cargo +nightly fetch --locked
+      - run: cargo +nightly test --workspace --exclude oracledb-pyshim --locked
+      - run: cargo +nightly clippy --workspace --exclude oracledb-pyshim --no-deps -- -D warnings
+        if: ${{ !cancelled() }}

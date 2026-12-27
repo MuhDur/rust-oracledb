@@ -1,5 +1,9 @@
 # Exact-SHA release-candidate proof
 
+> Retired 2026-12-27: no workflow runs this any more. `ci.yml` and
+> `version-matrix.yml` decide whether a commit can be released, see
+> [PUBLISHING.md](PUBLISHING.md).
+
 `scripts/verify_release_exact_sha.sh --tag vX.Y.Z --sha <40-lowercase-hex>`
 is a read-only check for a prospective release. It never creates a tag, changes
 a ref, pushes, publishes a crate, or creates a GitHub release. Its success

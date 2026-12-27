@@ -1,5 +1,9 @@
 # Entry-trace contract
 
+> Retired 2026-12-27: no workflow runs this any more. `ci.yml` and
+> `version-matrix.yml` decide whether a commit can be released, see
+> [PUBLISHING.md](PUBLISHING.md).
+
 `scripts/entry_trace_contract.json` is the release-critical entry-point map.
 It is checked by `scripts/check_entry_trace_contract.sh`, which runs in both
 the direct fast CI workflow and the reusable Required-quality workflow.

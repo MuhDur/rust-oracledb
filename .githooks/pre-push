@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reject pushes whose baseline inputs changed without regenerating the checked
-# derived artifacts. CI's Required baseline gate remains the authoritative
-# backstop; this hook only moves the same failure to the developer's machine.
+# derived artifacts. The api job in ci.yml is the authoritative
+# check; this hook only moves the same failure to the developer's machine.
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
@@ -19,8 +19,9 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     base="$EMPTY_TREE"
   fi
 
-  if git diff --name-only "$base" "$local_sha" -- | rg -q \
-    '^(crates/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.github/workflows/|scripts/|docs/baseline/)'; then
+  # Twelve cargo public-api runs: only when the public API can have changed. An
+  # unknown remote commit makes git fail and so runs the check too.
+  if ! git diff --quiet "$base" "$local_sha" -- crates Cargo.toml Cargo.lock; then
     needs_baseline_check=true
     break
   fi

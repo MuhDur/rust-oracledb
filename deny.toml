@@ -3,8 +3,8 @@
 # Runnable locally and ready for CI:
 #     cargo deny check
 #
-# `cargo deny check` is wired into CI: ci.yml, _quality.yml (the reusable quality
-# suite), and release.yml all run it. The gate is exit-0 clean.
+# ci.yml runs `cargo deny check` on every commit and soak.yml weekly, because new
+# advisories appear without one. The gate is exit-0 clean.
 #
 # Scope: this is a pure-Rust async Oracle driver workspace (oracledb-protocol,
 # oracledb, oracledb-pyshim). The license allow-list and advisory policy below

@@ -1,8 +1,7 @@
-# tier: B
 name: Live (database) tests
 
 # The driver's live tests are #[ignore] (they require an Oracle listener), so the
-# standard `required`/`canary` lanes never run them — which let a real regression
+# ordinary test jobs never run them — which let a real regression
 # sit undetected (bead bur7). This lane runs them against a real Oracle Free 23ai
 # container, SERIALLY (the small single-instance DB is sensitive to parallel load,
 # so serial keeps the run deterministic). Earlier "flakes" f0ad (a CLOB-refetched-
@@ -10,26 +9,39 @@ name: Live (database) tests
 # root-caused to real driver bugs, fixed, and now run unconditionally with offline
 # regressions guarding them — no tests are skipped here.
 #
-# Nightly + on-demand, not per-PR: the Oracle container takes a minute+ to start.
+# Runs once per push to main that changes the driver, and on demand. Not per PR:
+# the Oracle container takes a minute+ to start.
 #
 # Scope note: this runs the DRIVER's own live tests (which self-provision their
 # tables and need only the pythontest user). The full python-oracledb conformance
 # suite (`harness/run.sh`) remains operator-run-only because it additionally
 # needs a Python venv, a maturin-built PyO3 pyshim, and the pinned reference
-# checkout. The required CI workflow separately executes the pyshim's Rust unit
+# checkout. ci.yml separately executes the pyshim's Rust unit
 # tests without a database.
 
 on:
-  schedule:
-    - cron: '0 4 * * *'   # 04:00 UTC nightly
-  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/container.sh"
+      - "scripts/bootstrap_live_schema.sh"
+      - ".github/workflows/live.yml"
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
 concurrency:
   group: live-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   live:
@@ -79,21 +91,17 @@ jobs:
           test "$FAILOVER_USER" = "$PYO_TEST_MAIN_USER"
           test "$FAILOVER_PASSWORD" = "$PYO_TEST_MAIN_PASSWORD"
 
-      # trybuild builds its fixtures with --offline and its own rustflags, so it
-      # needs dependencies the serial-dalek build above never downloads.
-      - name: Fetch locked dependencies for offline trybuild tests
-        run: cargo fetch --locked
-
       # live_statement_cache.rs compares NUMBER binds with python-oracledb.
       - name: Install the python-oracledb reference
         run: |
           python3 -m venv "$RUNNER_TEMP/reference"
           "$RUNNER_TEMP/reference/bin/pip" install 'oracledb==4.0.1'
           echo "$RUNNER_TEMP/reference/bin" >> "$GITHUB_PATH"
+          echo "ORACLEDB_GT_PYTHON=$RUNNER_TEMP/reference/bin/python" >> "$GITHUB_ENV"
 
       - name: Driver live tests (serial, ignored)
         run: |
-          set -uo pipefail
+          set -euo pipefail
           eval "$(scripts/container.sh env)"
           # --test-threads=1: the single small DB is sensitive to parallel load.
           # ALL live tests run — including live_typed_roundtrip_matrix_e12 (f0ad)
@@ -101,17 +109,11 @@ jobs:
           # former flakiness was real driver bugs now fixed (a CLOB-refetched-as-
           # LONG status-trailer desync and a stranded speculative-fetch wedge,
           # each with an offline regression). A real regression must fail the lane.
-          # The 2nd attempt only covers a genuine infra transient (container blip).
+          # After a runner or container problem: gh run rerun RUN_ID --failed
           # `--tests` scopes the run to test targets (lib unit + integration), so
           # `--include-ignored` un-ignores the live integration tests WITHOUT also
           # forcing the `#[doc] ```ignore` examples (e.g. oracledb-derive) to run;
           # doctests are covered by the offline gate.
-          for attempt in 1 2; do
-            echo "::group::live test attempt $attempt"
-            if cargo test --workspace --exclude oracledb-pyshim --tests -- --include-ignored --test-threads=1; then
-              echo "::endgroup::"; echo "live tests passed on attempt $attempt"; exit 0
-            fi
-            echo "::endgroup::"; echo "attempt $attempt failed; retrying once"
-          done
-          echo "live tests failed after 2 attempts" >&2
-          exit 1
+          # The trybuild compile test needs no database, takes four minutes and has
+          # already run in ci.yml.
+          cargo test --workspace --exclude oracledb-pyshim --tests --no-fail-fast -- --include-ignored --test-threads=1 --skip from_row_derive_compile_surface

@@ -1,5 +1,9 @@
 # Local Required proof
 
+> Retired 2026-12-27: no workflow runs this any more. `ci.yml` and
+> `version-matrix.yml` decide whether a commit can be released, see
+> [PUBLISHING.md](PUBLISHING.md).
+
 `scripts/verify_required_local.sh` is the local counterpart to the effective
 `required` profile in `.github/workflows/_quality.yml`. It emits
 `required-proof/v2`: an exact SHA, tool versions, enforced resource budget, and

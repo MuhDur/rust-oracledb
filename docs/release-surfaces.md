@@ -16,8 +16,7 @@ python3 scripts/release_surface_manifest.py --write
 python3 scripts/release_surface_manifest.py --check
 ```
 
-`scripts/check_release_surface_versions.sh` is the stable CI entry point for
-the check command. Historical release notes and qualification evidence are
+CI runs the check command through `scripts/release_preflight.sh`. Historical release notes and qualification evidence are
 intentionally outside this generator: they record the release that happened,
 not the release currently being prepared.
 

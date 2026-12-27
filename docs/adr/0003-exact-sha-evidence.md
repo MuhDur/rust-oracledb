@@ -1,6 +1,12 @@
 # ADR-0003: Release Evidence Is Per Exact Candidate SHA
 
-Status: Accepted
+Status: Accepted, amended 2026-12-27
+
+Amendment of 2026-12-27: the rule stays that a release is judged by results for
+its exact commit. The separate `release-qualification` workflow and its evidence
+files are gone: it repeated tests that were already green. `release.yml` asks
+GitHub whether `ci.yml` and `version-matrix.yml` are green for the tagged commit.
+Fuzzing, benchmarks and the newest nightly run weekly and do not gate a release.
 
 Date: 2026-06-19
 

@@ -1,31 +1,41 @@
-# tier: A
 name: CI
 
+# The one test run per commit. release.yml asks GitHub whether this workflow and
+# version-matrix.yml are green for the tagged commit instead of testing again, so
+# every job here must be able to fail the run: no continue-on-error.
+# Slow or drifting checks (fuzzing, benchmarks, floating nightly, feature
+# powerset, macOS tests) run weekly in soak.yml.
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-
-env:
-  CARGO_TERM_COLOR: always
+  workflow_dispatch: {}
 
 # Least privilege: no CI job touches the token or needs write scope.
 permissions:
   contents: read
 
+# A new push replaces the running check of a pull request. Commits on main each
+# keep their own run, because any of them may be released.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
-# Release jobs retain the pinned nightly for reproducibility. The stable matrix
-# checks Linux and macOS with asupersync's nightly-outcome-try feature disabled.
-# The publish=false PyO3 harness is checked with the whole workspace; its live
-# reference suite remains operator-run and Rust unit tests run in pyshim-unit.
+env:
+  CARGO_TERM_COLOR: always
+  # Without debug info the target folder stays small enough for the runner disk.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PUBLIC_API_VERSION: "0.52.0"
+  CARGO_SEMVER_CHECKS_VERSION: "0.48.0"
+
 jobs:
-  fmt:
-    name: rustfmt
+  lint:
+    name: lint, docs, secrets, licenses
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -33,17 +43,64 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: nightly-2026-05-11
-          components: rustfmt
+          components: rustfmt, clippy
       - run: cargo fmt --all -- --check
+      # Runs scripts/secret_scan.sh and the version checks across the workspace.
+      - name: Secret scan and release metadata
+        run: bash scripts/release_preflight.sh
+      - name: Connect-trace secret exclusion
+        run: bash scripts/check_trace_secret_exclusion.sh
+      - uses: taiki-e/install-action@6385177bd1684e175e09301c9ee3ae18c14a367e # cargo-deny
+      - run: cargo deny check
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # --no-deps, not --all-targets: the workspace enables clippy::unwrap_used,
+      # which legitimately fires on test code under --all-targets.
+      - run: cargo clippy --workspace --exclude oracledb-pyshim --no-deps -- -D warnings
+      # Not gated with -D warnings: some doc-comments carry intentional
+      # `[bracketed]` text and feature-gated intra-doc links that warn under the
+      # default-feature doc build.
+      - run: cargo doc --workspace --exclude oracledb-pyshim --no-deps
+      - name: curve25519-dalek uses its serial backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p oraclemcp-driver-cx --message-format json-render-diagnostics |
+            python3 scripts/check_dalek_backend.py
+
+  test:
+    name: tests (Linux, release toolchain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: nightly-2026-05-11
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # trybuild builds its fixtures with --offline and its own rustflags, so it
+      # needs dependencies an ordinary build never downloads.
+      - run: cargo fetch --locked
+      - name: Workspace tests and doc tests
+        run: cargo test --workspace --exclude oracledb-pyshim --locked
+      # Covers cassette replay and the arrow, soda, chrono, uuid, serde_json,
+      # rust_decimal and tracing code. The compile-surface test does not depend
+      # on features and has just run above.
+      - name: Driver tests with every feature
+        run: cargo test -p oraclemcp-driver-cx --all-features --locked -- --skip from_row_derive_compile_surface
+      # The protocol crate without its built-in RustCrypto primitives.
+      - name: Protocol tests without built-in cryptography
+        run: cargo test -p oraclemcp-driver-cx-protocol --no-default-features --locked
 
   stable:
-    name: stable (${{ matrix.os }})
+    name: stable Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -60,7 +117,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
         with:
-          key: stable-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Refuse nightly runtime features on every target
         shell: bash
         run: |
@@ -74,64 +131,17 @@ jobs:
               ;;
           esac
       - run: cargo +stable check --workspace --all-targets --locked
-      - run: cargo +stable test --workspace --exclude oracledb-pyshim --locked
-      - run: cargo +stable package -p oraclemcp-driver-cx-protocol -p oraclemcp-driver-cx-derive -p oraclemcp-driver-cx --no-verify --locked
-
-  clippy:
-    name: clippy (-D warnings)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
-        with:
-          toolchain: nightly-2026-05-11
-          components: clippy
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
-      # --no-deps, not --all-targets: the workspace enables clippy::unwrap_used,
-      # which legitimately fires on test code under --all-targets.
-      - run: cargo clippy --workspace --exclude oracledb-pyshim --no-deps -- -D warnings
-
-  test:
-    name: cargo test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
-        with:
-          toolchain: nightly-2026-05-11
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
-      # preinstalled toolchains we don't use so a large combo can't hit "No space
-      # left on device". rustup installs to ~/.cargo + ~/.rustup, not
-      # hostedtoolcache, so removing the tool cache is safe here.
-      - name: Free disk space for the test
-        run: |
-          rm_cmd="$(printf '%b' '\x72\x6d -\x72\x66')"
-          docker_cmd="$(printf '%b' '\x64\x6f\x63\x6b\x65\x72')"
-          docker_image_cmd="$(printf '%b' '\x69\x6d\x61\x67\x65\x20\x70\x72\x75\x6e\x65\x20\x2d\x2d\x61\x6c\x6c\x20\x2d\x2d\x66\x6f\x72\x63\x65')"
-          sudo $rm_cmd \
-            /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/lib/android \
-            /opt/hostedtoolcache /usr/share/swift /usr/lib/jvm \
-            /usr/local/share/powershell /usr/share/miniconda \
-            /usr/local/lib/node_modules 2>/dev/null || true
-          sudo $docker_cmd $docker_image_cmd 2>/dev/null || true
-          df -h /
-      # trybuild builds its fixtures with --offline and its own rustflags, so it
-      # needs dependencies the serial-dalek build above never downloads.
-      - name: Fetch locked dependencies for offline trybuild tests
-        run: cargo fetch --locked
-      - run: cargo test --workspace --exclude oracledb-pyshim
-      - run: cargo test -p oraclemcp-driver-cx --features cassette
-      # The protocol crate without its built-in RustCrypto primitives.
-      - run: cargo test -p oraclemcp-driver-cx-protocol --no-default-features
-      - run: cargo test --workspace --exclude oracledb-pyshim --doc
+      - run: cargo +stable check -p oraclemcp-driver-cx --no-default-features --locked
+      # Builds all three crates from their packed archives, the driver against the
+      # packed siblings, exactly as crates.io users will build them.
+      - name: Build the packaged crates
+        if: ${{ runner.os == 'Linux' }}
+        run: cargo +stable package -p oraclemcp-driver-cx-protocol -p oraclemcp-driver-cx-derive -p oraclemcp-driver-cx --all-features --locked
 
   pyshim-unit:
     name: pyshim Rust unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -143,6 +153,8 @@ jobs:
         with:
           toolchain: nightly-2026-05-11
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Match parity_rigor.sh: create a venv, then let maturin build the shim
       # as an extension module. Modern maturin sets PYO3_BUILD_EXTENSION_MODULE
       # for this build only, leaving cargo test free to link libpython.
@@ -166,9 +178,10 @@ jobs:
             PYO3_PYTHON="$PWD/.venv-pyshim/bin/python" \
             cargo test -p oracledb-pyshim --lib
 
-  docs:
-    name: cargo doc (builds)
+  api:
+    name: public API and reference parity
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -177,117 +190,49 @@ jobs:
         with:
           toolchain: nightly-2026-05-11
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
-      # Not gated with -D warnings: some doc-comments carry intentional
-      # `[bracketed]` text and feature-gated intra-doc links that warn under the
-      # default-feature doc build (matching oraclemcp's docs job policy).
-      - run: cargo doc --workspace --exclude oracledb-pyshim --no-deps
-
-  # Supply-chain / license gate, driven by the committed deny.toml.
-  # (cargo-deny is a standalone binary — no Rust toolchain needed.)
-  supply-chain:
-    name: cargo deny (advisories, licenses, bans, sources)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          persist-credentials: false
-      - uses: taiki-e/install-action@6385177bd1684e175e09301c9ee3ae18c14a367e # cargo-deny
-      - run: cargo deny check
-
-  # Catch workspace version skew / missing-package drift at PR time, not just at
-  # tag time. No token, no tag, no main-ancestry — the script validates only that
-  # all crates share one version when RELEASE_TAG/RELEASE_REQUIRE_MAIN are unset.
-  release-metadata:
-    name: release metadata sync
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
-        with:
-          toolchain: nightly-2026-05-11
-      - run: bash scripts/release_preflight.sh
-
-  evidence-controls:
-    name: evidence control contracts
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          # Evidence records cite historical implementing commits; the audit
-          # must be able to resolve them rather than treating a shallow clone
-          # as absent evidence.
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify checked entry traces and release/evidence contracts
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash scripts/check_evidence_contract.sh
-          bash scripts/check_entry_trace_contract.sh --self-test
-          bash scripts/check_release_surface_versions.sh
-          bash scripts/check_ci_taxonomy.sh
-          bash scripts/check_bead_close_evidence.sh
-
-  musl-size-smoke:
-    name: musl size gate smoke
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
-        with:
-          toolchain: nightly-2026-05-11
-          targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
-      - name: Smoke musl binary-size gate
-        shell: bash
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          bash scripts/check_musl_size.sh
-
-  # The manifest-driven cargo-fuzz targets are listed in
-  # crates/oracledb-protocol/fuzz/targets.toml and live in the standalone
-  # crates/oracledb-protocol/fuzz crate (not a workspace member), so nothing
-  # else in CI compiles them. This non-blocking job keeps them from bit-rotting.
-  # Pinned to the gnu target (cargo-fuzz defaults to musl, which breaks the
-  # ASan build).
-  fuzz-build:
-    name: fuzz targets compile/smoke (nightly)
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    env:
-      CARGO_BUILD_JOBS: "16"
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
-        with:
-          toolchain: nightly-2026-05-11
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Compiled once, then restored with the cache above.
+      - run: cargo install cargo-public-api --version "$CARGO_PUBLIC_API_VERSION" --locked
       - uses: taiki-e/install-action@b8cecb83565409bcc297b2df6e77f030b2a468d5 # v2
         with:
-          tool: cargo-fuzz
-      - name: Build manifest targets and smoke required tier
-        working-directory: crates/oracledb-protocol
+          tool: cargo-semver-checks@${{ env.CARGO_SEMVER_CHECKS_VERSION }}
+      # Also fails when an async method has no blocking twin.
+      - name: Public API matches the reviewed snapshot
+        run: |
+          mkdir -p "$RUNNER_TEMP/baseline"
+          ORACLEDB_BASELINE_DIR="$RUNNER_TEMP/baseline" scripts/gen_baseline.sh --check
+      - run: bash scripts/check_api_ledger.sh
+      - run: bash scripts/check_single_path.sh
+      # reference/ is the clean-room python-oracledb checkout (gitignored, never
+      # vendored), pinned at the tag docs/reference-gates.tsv was made from.
+      - name: Version gates match python-oracledb
+        run: |
+          bash scripts/pin-reference.sh
+          bash scripts/extract_reference_gates.sh --check
+          bash scripts/extract_reference_gates.sh --check-coverage
+      # Compares with the last version on crates.io. A crate without a published
+      # version is skipped on that exact answer; every other failure is fatal.
+      - name: SemVer check against crates.io
         shell: bash
         run: |
           set -euo pipefail
-          python3 fuzz/scripts/check_targets_manifest.py check
-          while IFS= read -r target; do
-            cargo fuzz build "$target" --target x86_64-unknown-linux-gnu
-          done < <(python3 fuzz/scripts/check_targets_manifest.py list)
-          while IFS= read -r target; do
-            read -r -a fuzz_flags <<< "$(python3 fuzz/scripts/check_targets_manifest.py flags "$target")"
-            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- "${fuzz_flags[@]}"
-          done < <(python3 fuzz/scripts/check_targets_manifest.py list --tier required)
+          check_release() {
+            local package="$1"
+            local output
+
+            if output="$(CARGO_TERM_COLOR=never cargo semver-checks check-release -p "$package" 2>&1)"; then
+              printf '%s\n' "$output"
+              return 0
+            fi
+
+            printf '%s\n' "$output"
+            if grep -Fq "$package not found in registry (crates.io)" <<<"$output"; then
+              echo "::notice::Skipping the SemVer check for $package: nothing published yet"
+              return 0
+            fi
+            return 1
+          }
+
+          check_release oraclemcp-driver-cx-protocol
+          check_release oraclemcp-driver-cx

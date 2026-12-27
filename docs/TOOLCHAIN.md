@@ -21,7 +21,7 @@ The decision is recorded in [ADR-0001](adr/0001-nightly-asupersync.md).
 
 Move the pin only when there is a concrete reason:
 
-- the canary lane finds a floating-nightly break that affects this workspace;
+- the weekly nightly job finds a floating-nightly break that affects this workspace;
 - an `asupersync` upgrade requires a newer nightly;
 - a toolchain or dependency security fix requires a newer nightly.
 
@@ -32,33 +32,32 @@ default.
 Current pin sites:
 
 - `rust-toolchain.toml`
-- `.github/workflows/_quality.yml` for every non-canary profile
 - `.github/workflows/ci.yml`
 - `.github/workflows/release.yml`
+- `.github/workflows/version-matrix.yml`, `live.yml`, `soak.yml` and `tsan.yml`
 - `docs/TOOLCHAIN.md`
 - `.claude/skills/oracledb/SKILL.md`
 
-## Canary Response
+## When the newest nightly breaks
 
-When `canary.yml` goes red, first decide whether it is a toolchain break:
+When the job "tests (Linux, newest nightly)" in `soak.yml` goes red, first decide whether it is a toolchain break:
 
-1. Compare it with the required lane on the same `main` commit.
-2. If required CI is also red, treat it as a normal repository regression.
-3. If only canary is red, inspect the failing command and the reported `rustc`
+1. Compare it with `ci.yml` on the same `main` commit.
+2. If CI is also red, treat it as a normal repository regression.
+3. If only the nightly job is red, inspect the failing command and the reported `rustc`
    version.
 4. Continue only when the failure is caused by floating nightly behavior, such as
    a `try_trait_v2` change, rustdoc-json drift, rustfmt/clippy drift, or a
    compiler regression.
 
-Scheduled canary and soak runs are discovery lanes. They fail normally so their
-status is truthful, but they do not replace required CI or manual release
-qualification.
+The weekly jobs are for discovery. They fail normally so their status is
+truthful, but they do not gate a release.
 
 ## Re-pin Procedure
 
 Use this procedure from a clean checkout on `main`.
 
-1. Pick the candidate nightly from the canary log:
+1. Pick the candidate nightly from the log of that job:
 
    ```bash
    export NEW_NIGHTLY=nightly-YYYY-MM-DD
@@ -68,9 +67,9 @@ Use this procedure from a clean checkout on `main`.
 2. Edit every pin site:
 
    - `rust-toolchain.toml`
-   - `.github/workflows/_quality.yml`
    - `.github/workflows/ci.yml`
    - `.github/workflows/release.yml`
+   - `.github/workflows/version-matrix.yml`, `live.yml`, `soak.yml` and `tsan.yml`
    - this file
    - `.claude/skills/oracledb/SKILL.md`
 
@@ -105,12 +104,12 @@ Use this procedure from a clean checkout on `main`.
    `docs/baseline/source_commit.txt` anchored to the same source commit.
 
 6. Commit the pin change, the baseline drift if any, and the Beads update
-   together. Push it to `main`, then rerun `canary.yml` and confirm the required
-   lane is still green.
+   together. Push it to `main`, then run `soak.yml` by hand and confirm that CI
+   is still green.
 
 ## Do Not
 
-- Do not make canary failures pass with `continue-on-error`.
+- Do not make failures of the nightly job pass with `continue-on-error`.
 - Do not make branch protection depend on discovery lanes.
 - Do not switch this workspace to stable Rust while `asupersync` needs nightly
   features.

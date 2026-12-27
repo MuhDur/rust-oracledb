@@ -9,11 +9,14 @@ cd "$ROOT"
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/release_preflight.sh [--pre-tag|--self-test]
+Usage: scripts/release_preflight.sh [--pre-tag|--require-green]
 
-Validates release metadata by default. Before creating a release tag, run with
-RELEASE_TAG=vX.Y.Z and --pre-tag to require that the exact current origin/main
-commit already has every Required check, including the live version matrix.
+Without an option: secret scan and release metadata.
+--require-green  also require that ci.yml and version-matrix.yml are green on
+                 GitHub for exactly the checked-out commit. RELEASE_WAIT_MINUTES
+                 (default 0) says how long to wait for runs still going.
+--pre-tag        the same before the tag exists: needs RELEASE_TAG=vX.Y.Z and a
+                 commit that is on origin/main.
 USAGE
 }
 
@@ -29,12 +32,58 @@ fail() {
   exit 1
 }
 
-live_matrix_checks=(
-  "free23 full suite"
-  "xe11 full suite"
-  "xe18 full suite"
-  "xe21 full suite"
-)
+# The two workflows a release relies on. Neither may contain continue-on-error,
+# so a successful run means that every job in it succeeded.
+release_workflows=(ci.yml version-matrix.yml)
+
+# Print "<state> <url>" for the newest run of a workflow at one commit. The state
+# is missing, pending or the conclusion of the finished run. Runs of pull
+# requests do not count: they test a merge commit, not this one.
+workflow_state() {
+  local workflow="$1" sha="$2" runs
+  runs="$(gh run list --workflow "$workflow" --commit "$sha" --limit 100 \
+    --json event,status,conclusion,url,createdAt)" || return 1
+  jq -r '
+    [.[] | select(.event == "push" or .event == "workflow_dispatch")]
+    | sort_by(.createdAt) | last
+    | if . == null then "missing -"
+      elif .status != "completed" then "pending \(.url)"
+      else "\(.conclusion) \(.url)" end
+  ' <<<"$runs"
+}
+
+# Fail unless every release workflow is green for this commit. A run that is
+# still going, or that GitHub has not listed yet, is waited for. The second
+# argument is the ref to start a missing run on: it has to point at this commit.
+require_green_commit() {
+  local sha="$1" ref="$2" workflow state url waiting
+  local deadline=$((SECONDS + ${RELEASE_WAIT_MINUTES:-0} * 60))
+  local missing_deadline=$((SECONDS + 180))
+  [ "$deadline" -ge "$missing_deadline" ] || missing_deadline="$deadline"
+  while :; do
+    waiting=""
+    for workflow in "${release_workflows[@]}"; do
+      read -r state url <<<"$(workflow_state "$workflow" "$sha" || echo "unknown -")"
+      case "$state" in
+        success) ;;
+        missing)
+          [ "$SECONDS" -lt "$missing_deadline" ] ||
+            fail "$workflow has no run for $sha; start it with: gh workflow run $workflow --ref $ref"
+          waiting="$waiting $workflow(missing)"
+          ;;
+        pending|unknown)
+          [ "$SECONDS" -lt "$deadline" ] || fail "$workflow is $state for $sha: $url"
+          waiting="$waiting $workflow($state)"
+          ;;
+        *) fail "$workflow is $state for $sha: $url" ;;
+      esac
+    done
+    [ -n "$waiting" ] || break
+    echo "release-preflight: waiting for$waiting"
+    sleep 20
+  done
+  echo "release-preflight: ${release_workflows[*]} are green for $sha"
+}
 
 # The published driver's docs-only 0.9.3 republish intentionally does not
 # advance the protocol, derive, or harness crates from workspace 0.9.2. Keep
@@ -53,101 +102,11 @@ workspace_version_from_packages() {
   printf '%s' "$workspace_versions"
 }
 
-# Validate the machine-readable Required-CI report used by the pre-tag path.
-# This stays deliberately strict: an absent, non-terminal, red, or unknown
-# check is never evidence that the candidate can be tagged. The four live
-# matrix lanes receive a specific diagnostic because their main-only path
-# filter is the release trap this preflight closes.
-check_pre_tag_ci_status() {
-  local candidate_sha="$1"
-  local report="$2"
-  local expected_matrix_json
-  expected_matrix_json="$(printf '%s\n' "${live_matrix_checks[@]}" | jq -R . | jq -s 'sort')"
-
-  if ! jq -e --arg sha "$candidate_sha" '
-    .schema == "ci-taxonomy/v1" and
-    .sha == $sha and
-    (.ci_green | type == "boolean") and
-    (.required_not_green | type == "array") and
-    (.required_missing_path_filtered | type == "array") and
-    (.required_missing_unexpected | type == "array") and
-    (.unknown_jobs | type == "array")
-  ' >/dev/null <<<"$report"; then
-    echo "release-preflight: E_PRETAG_CI_STATUS_INVALID: ci-taxonomy returned an invalid report for $candidate_sha" >&2
-    return 2
-  fi
-
-  if jq -e --arg sha "$candidate_sha" '
-    .sha == $sha and
-    .ci_green == true and
-    .required_not_green == [] and
-    .required_missing_path_filtered == [] and
-    .required_missing_unexpected == [] and
-    .unknown_jobs == []
-  ' >/dev/null <<<"$report"; then
-    return 0
-  fi
-
-  if jq -e --argjson expected "$expected_matrix_json" '
-    .ci_green == false and
-    (.required_missing_path_filtered | sort) == $expected and
-    .required_not_green == [] and
-    .required_missing_unexpected == [] and
-    .unknown_jobs == []
-  ' >/dev/null <<<"$report"; then
-    echo "release-preflight: E_PRETAG_LIVE_MATRIX_MISSING: $candidate_sha has no exact-SHA live version-matrix checks" >&2
-    echo "release-preflight: before tagging, dispatch version-matrix.yml on main at this candidate, wait for all four lanes, then rerun: python3 scripts/ci_taxonomy.py --status $candidate_sha" >&2
-    return 1
-  fi
-
-  echo "release-preflight: E_PRETAG_REQUIRED_CI_NOT_GREEN: Required CI is not fully green for $candidate_sha" >&2
-  printf '%s\n' "$report" >&2
-  return 1
-}
-
-run_self_test() {
-  local docs_only_sha="1111111111111111111111111111111111111111"
-  local green_sha="2222222222222222222222222222222222222222"
-  local docs_only_report
-  local green_report
-  local output
-  local split_workspace_packages
-  local mismatched_workspace_packages
-  local parsed_version
-
-  split_workspace_packages=$'oraclemcp-driver-cx-protocol\t0.9.2\noraclemcp-driver-cx-derive\t0.9.2\noraclemcp-driver-cx\t0.9.3\noraclemcp-pyshim\t0.9.2'
-  parsed_version="$(workspace_version_from_packages "$split_workspace_packages")" ||
-    fail "self-test rejected the explicit driver package version split"
-  [ "$parsed_version" = "0.9.2" ] ||
-    fail "self-test selected driver 0.9.3 instead of workspace 0.9.2"
-
-  mismatched_workspace_packages=$'oraclemcp-driver-cx-protocol\t0.9.2\noraclemcp-driver-cx-derive\t0.9.1\noraclemcp-driver-cx\t0.9.3\noraclemcp-pyshim\t0.9.2'
-  if workspace_version_from_packages "$mismatched_workspace_packages" >/dev/null 2>&1; then
-    fail "self-test accepted a mismatch among workspace-inheriting packages"
-  fi
-
-  docs_only_report="$(jq -n --arg sha "$docs_only_sha" \
-    --argjson missing "$(printf '%s\n' "${live_matrix_checks[@]}" | jq -R . | jq -s 'sort')" \
-    '{schema: "ci-taxonomy/v1", sha: $sha, ci_green: false, required_not_green: [], required_missing_path_filtered: $missing, required_missing_unexpected: [], unknown_jobs: []}')"
-  green_report="$(jq -n --arg sha "$green_sha" \
-    '{schema: "ci-taxonomy/v1", sha: $sha, ci_green: true, required_not_green: [], required_missing_path_filtered: [], required_missing_unexpected: [], unknown_jobs: []}')"
-
-  if output="$(check_pre_tag_ci_status "$docs_only_sha" "$docs_only_report" 2>&1)"; then
-    fail "self-test accepted a docs-only candidate without the four live matrix checks"
-  fi
-  grep -Fqx "release-preflight: E_PRETAG_LIVE_MATRIX_MISSING: $docs_only_sha has no exact-SHA live version-matrix checks" <<<"$output" ||
-    fail "self-test did not identify the docs-only live-matrix gap"
-  check_pre_tag_ci_status "$green_sha" "$green_report" ||
-    fail "self-test rejected a fully green Required-CI report"
-
-  echo "release-preflight: self-test OK — version split and docs-only live-matrix guards"
-}
-
 mode="metadata"
 case "${1:-}" in
   "") ;;
   --pre-tag) mode="pre-tag" ;;
-  --self-test) mode="self-test" ;;
+  --require-green) mode="require-green" ;;
   -h|--help)
     usage
     exit 0
@@ -157,12 +116,6 @@ case "${1:-}" in
     exit 2
     ;;
 esac
-
-if [ "$mode" = "self-test" ]; then
-  need jq
-  run_self_test
-  exit 0
-fi
 
 need cargo
 need jq
@@ -190,22 +143,13 @@ driver_count="$(printf '%s\n' "$package_lines_text" | awk -F '\t' '$1 == "oracle
 [ "$driver_count" = "1" ] ||
   fail "expected exactly one oraclemcp-driver-cx package in cargo metadata"
 
-# Release documentation must advance with the workspace version. Fail closed
-# when either source is absent/unreadable, require a real version heading (not a
-# narrative substring), and require the K10 record to identify the exact current
-# workspace version positively rather than trying to enumerate every stale
-# wording that authors might use.
+# The changelog needs a real heading for the version, not a mention of it.
 changelog="CHANGELOG.md"
-k10_record="docs/design/k10-row-stream.md"
 [ -f "$changelog" ] && [ -r "$changelog" ] ||
   fail "$changelog is missing or unreadable"
-[ -f "$k10_record" ] && [ -r "$k10_record" ] ||
-  fail "$k10_record is missing or unreadable"
 version_re="${version//./\\.}"
 grep -Eq "^## \\[$version_re\\](\\([^)]*\\))?( - [0-9]{4}-[0-9]{2}-[0-9]{2})?$" "$changelog" ||
   fail "$changelog has no release heading for workspace version $version"
-grep -Eq "^Status: implemented in (prepared )?workspace version $version_re;" "$k10_record" ||
-  fail "$k10_record does not positively identify workspace version $version as implemented"
 
 # The three crates that actually get published, in dependency order.
 expected_packages=(
@@ -257,17 +201,11 @@ if [ -n "$tag" ]; then
     fail "tag '$tag' is not a supported semver tag (expected vX.Y.Z or vX.Y.Z-prerelease)"
   [ "$tag" = "v$version" ] ||
     fail "tag '$tag' does not match workspace version '$version' (expected v$version)"
-
-  # Exact-SHA Required and matrix evidence is produced by the manual
-  # release-qualification workflow and consumed in release.yml.  It is kept
-  # outside the commit: committing a result changes the SHA it claims to prove.
-  # The tag workflow runs verify_release_exact_sha.py after this metadata check;
-  # unlike the retired local convention, it never substitutes a parent artifact.
 fi
 
 # On a real tag build, require the tagged commit to be contained in origin/main
 # so crates.io can never publish from an off-branch commit.
-if [ "${RELEASE_REQUIRE_MAIN:-false}" = "true" ]; then
+if [ "${RELEASE_REQUIRE_MAIN:-false}" = "true" ] || [ "$mode" = "pre-tag" ]; then
   need git
   git fetch --no-tags origin main >/dev/null 2>&1 || fail "could not fetch origin/main for tag ancestry check"
   git merge-base --is-ancestor HEAD origin/main ||
@@ -276,19 +214,14 @@ fi
 
 if [ "$mode" = "pre-tag" ]; then
   [ -n "$tag" ] || fail "--pre-tag requires RELEASE_TAG=v$version"
+fi
+if [ "$mode" != "metadata" ]; then
   need git
-  need python3
   need gh
-  git fetch --no-tags origin main >/dev/null 2>&1 || fail "could not fetch origin/main for pre-tag validation"
-  candidate_sha="$(git rev-parse HEAD)"
-  main_sha="$(git rev-parse origin/main)"
-  [ "$candidate_sha" = "$main_sha" ] ||
-    fail "pre-tag candidate $candidate_sha is not current origin/main $main_sha; update to main and qualify that exact SHA"
-
-  ci_status="$(python3 "$ROOT/scripts/ci_taxonomy.py" --status "$candidate_sha" 2>/dev/null)" || {
-    [ -n "$ci_status" ] || fail "could not obtain ci-taxonomy status for $candidate_sha"
-  }
-  check_pre_tag_ci_status "$candidate_sha" "$ci_status" || exit $?
+  # Before the tag exists the commit has to be the tip of main to get a run.
+  ref=main
+  if [ "$mode" = "require-green" ] && [ -n "$tag" ]; then ref="$tag"; fi
+  require_green_commit "$(git rev-parse HEAD)" "$ref"
 fi
 
 echo "release-preflight: OK version=$version tag=${tag:-none}"

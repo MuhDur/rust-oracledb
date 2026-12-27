@@ -1,11 +1,8 @@
-# tier: A
+# Retired: ci.yml runs these checks once per commit. Manual only until deleted.
 name: Required
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
