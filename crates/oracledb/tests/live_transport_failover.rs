@@ -101,6 +101,11 @@ fn f1_dsn_connect_timeout_bounds_a_black_hole_dial() {
             source,
         } => match source.as_ref() {
             Error::CallTimeout(_) | Error::Io(_) => {}
+            // The only address of the list, with the reason of its dial.
+            Error::AllAddressesFailed(detail) => assert!(
+                detail.contains("192.0.2.1:1521") && detail.contains("timed out"),
+                "the failure should name the address and its timeout, got {detail:?}"
+            ),
             other => panic!("expected a bounded TCP timeout-class cause, got {other:?}"),
         },
         Error::CallTimeout(_) | Error::Io(_) => {}

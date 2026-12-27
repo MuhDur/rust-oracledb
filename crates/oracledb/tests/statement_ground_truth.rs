@@ -234,7 +234,7 @@ fn ground_truth_differential_vs_python() {
             "run",
             "-q",
             "-p",
-            "oracledb",
+            "oraclemcp-driver-cx",
             "--example",
             "statement_ground_truth",
             "--",
