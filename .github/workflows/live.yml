@@ -95,7 +95,7 @@ jobs:
       - name: Install the python-oracledb reference
         run: |
           python3 -m venv "$RUNNER_TEMP/reference"
-          "$RUNNER_TEMP/reference/bin/pip" install 'oracledb==4.0.1'
+          "$RUNNER_TEMP/reference/bin/pip" install 'oracledb==4.0.2'
           echo "$RUNNER_TEMP/reference/bin" >> "$GITHUB_PATH"
           echo "ORACLEDB_GT_PYTHON=$RUNNER_TEMP/reference/bin/python" >> "$GITHUB_ENV"
 
