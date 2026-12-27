@@ -403,8 +403,7 @@ pub fn parse_aq_enq_response_with_limits(
 ) -> Result<Option<Vec<u8>>> {
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut msgid: Option<Vec<u8>> = None;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_PARAMETER => {
@@ -419,7 +418,6 @@ pub fn parse_aq_enq_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number != 0 {
@@ -581,8 +579,7 @@ pub fn parse_aq_deq_response_with_limits(
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut result = AqDeqResult::default();
     let mut no_msg_found = false;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_PARAMETER => {
@@ -603,7 +600,6 @@ pub fn parse_aq_deq_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number == TNS_ERR_NO_MESSAGES_FOUND as u32 {
@@ -818,8 +814,7 @@ pub fn parse_aq_array_response_with_limits(
     let mut enq_msgid_blob: Option<Vec<u8>> = None;
     let mut response_num_iters: u32 = 0;
     let mut no_msg_found = false;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_PARAMETER => {
@@ -872,7 +867,6 @@ pub fn parse_aq_array_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number == TNS_ERR_NO_MESSAGES_FOUND as u32 {
@@ -1134,11 +1128,15 @@ mod tests {
     #[test]
     fn empty_queue_dequeue_yields_no_message() {
         // ORA-25228 is cleared and surfaces as no message. We can't synthesize a
-        // full error packet trivially here, so just confirm an empty response
-        // (status-only) yields None without error.
+        // full error packet trivially here, so just confirm a status-only
+        // response yields None without error.
         let caps = caps();
-        let res = parse_aq_deq_response(&[], caps, &AqPayloadKind::Raw).expect("parse");
+        let status = [TNS_MSG_TYPE_STATUS, 0, 0];
+        let res = parse_aq_deq_response(&status, caps, &AqPayloadKind::Raw).expect("parse");
         assert!(res.message.is_none());
+        // Nothing at all is no response.
+        let error = parse_aq_deq_response(&[], caps, &AqPayloadKind::Raw).unwrap_err();
+        assert!(error.is_incomplete_response());
     }
 
     fn deq_response_with_raw_image(image_length: u32, raw_image: &[u8]) -> Vec<u8> {

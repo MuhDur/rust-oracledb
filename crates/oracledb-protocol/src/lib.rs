@@ -144,7 +144,24 @@ pub enum ProtocolError {
     OsonTypeNotSupported(&'static str),
 }
 
+/// What [`ProtocolError::TtcDecode`] says when the bytes end too early.
+pub(crate) const MISSING_U8: &str = "missing u8";
+pub(crate) const TRUNCATED_PAYLOAD: &str = "truncated TTC payload";
+pub(crate) const INCOMPLETE_RESPONSE: &str = "incomplete query response";
+
 impl ProtocolError {
+    /// Whether the bytes ended before the response did, so that it can still
+    /// be read once more of them have arrived. Any other error stays.
+    ///
+    /// A damaged VECTOR value whose own length is too short for its elements
+    /// gives this error too, although its response is complete.
+    pub fn is_incomplete_response(&self) -> bool {
+        matches!(
+            self,
+            Self::TtcDecode(MISSING_U8 | TRUNCATED_PAYLOAD | INCOMPLETE_RESPONSE)
+        )
+    }
+
     pub fn resource_limit(&self) -> Option<ResourceLimit> {
         match self {
             Self::ResourceLimit {

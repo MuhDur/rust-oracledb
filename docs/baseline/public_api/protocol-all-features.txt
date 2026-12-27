@@ -1557,6 +1557,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::append_auth_phase_one(&mut alloc::vec
 pub fn oraclemcp_driver_cx_protocol::thin::append_auth_phase_two_token(&mut alloc::vec::Vec<u8>, &str, &str, &str, u32, &str, core::option::Option<&str>) -> oraclemcp_driver_cx_protocol::Result<()>
 pub fn oraclemcp_driver_cx_protocol::thin::append_auth_phase_two_token_with_pop(&mut alloc::vec::Vec<u8>, &str, &str, &str, u32, &str, core::option::Option<&str>, core::option::Option<oraclemcp_driver_cx_protocol::thin::TokenPop<'_>>) -> oraclemcp_driver_cx_protocol::Result<()>
 pub fn oraclemcp_driver_cx_protocol::thin::append_auth_phase_two_token_with_pop_and_proxy(&mut alloc::vec::Vec<u8>, &str, &str, &str, u32, &str, core::option::Option<&str>, core::option::Option<oraclemcp_driver_cx_protocol::thin::TokenPop<'_>>, core::option::Option<&str>) -> oraclemcp_driver_cx_protocol::Result<()>
+pub fn oraclemcp_driver_cx_protocol::thin::auth_response_is_complete(&[u8], u8, oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<bool>
 pub fn oraclemcp_driver_cx_protocol::thin::bind_template_from_type_name(&str, u32) -> oraclemcp_driver_cx_protocol::thin::BindValue
 pub fn oraclemcp_driver_cx_protocol::thin::bind_value_type_info(&oraclemcp_driver_cx_protocol::thin::BindValue) -> core::option::Option<oraclemcp_driver_cx_protocol::thin::BindTypeInfo>
 pub fn oraclemcp_driver_cx_protocol::thin::build_auth_phase_one_payload(&str, &str, &str, &str, &str, u32) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
@@ -1571,7 +1572,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::build_begin_pipeline_piggyback(u8, u6
 pub fn oraclemcp_driver_cx_protocol::thin::build_change_password_payload_with_seq(&str, &str, &str, u8, u8) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
 pub fn oraclemcp_driver_cx_protocol::thin::build_close_cursors_piggyback(&[u32], u8, u8) -> alloc::vec::Vec<u8>
 pub fn oraclemcp_driver_cx_protocol::thin::build_connect_packet_payload(&str, u16) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
-pub fn oraclemcp_driver_cx_protocol::thin::build_data_types_payload(bool) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
+pub fn oraclemcp_driver_cx_protocol::thin::build_data_types_payload(bool, bool) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
 pub fn oraclemcp_driver_cx_protocol::thin::build_define_fetch_payload_with_seq(u32, u32, u8, &[oraclemcp_driver_cx_protocol::thin::ColumnMetadata], u8) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
 pub fn oraclemcp_driver_cx_protocol::thin::build_end_pipeline_payload_with_seq(u8) -> alloc::vec::Vec<u8>
 pub fn oraclemcp_driver_cx_protocol::thin::build_execute_payload_with_bind_rows_and_options_with_seq(&str, u32, u8, bool, &[alloc::vec::Vec<oraclemcp_driver_cx_protocol::thin::BindValue>], oraclemcp_driver_cx_protocol::thin::ExecuteOptions, u8) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
@@ -1608,6 +1609,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::check_fetch_conversion(&oraclemcp_dri
 pub fn oraclemcp_driver_cx_protocol::thin::check_notification_header(&[u8]) -> oraclemcp_driver_cx_protocol::Result<usize>
 pub fn oraclemcp_driver_cx_protocol::thin::check_notification_header_with_limits(&[u8], oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<usize>
 pub fn oraclemcp_driver_cx_protocol::thin::classic_connect_response_is_complete(&[u8], oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<bool>
+pub fn oraclemcp_driver_cx_protocol::thin::clear_end_of_response_capability(&mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
 pub fn oraclemcp_driver_cx_protocol::thin::collection_flags_for(bool) -> u8
 pub fn oraclemcp_driver_cx_protocol::thin::column_metadata_is_xmltype(&oraclemcp_driver_cx_protocol::thin::ColumnMetadata) -> bool
 pub fn oraclemcp_driver_cx_protocol::thin::connect_data_fits_inline(&str) -> bool
@@ -1632,6 +1634,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::decode_timestamp_ltz_value(&[u8], ora
 pub fn oraclemcp_driver_cx_protocol::thin::define_metadata_from_bind(&oraclemcp_driver_cx_protocol::thin::ColumnMetadata, &oraclemcp_driver_cx_protocol::thin::BindValue) -> oraclemcp_driver_cx_protocol::thin::ColumnMetadata
 pub fn oraclemcp_driver_cx_protocol::thin::encode_lob_text(&str, u8, core::option::Option<&[u8]>) -> alloc::vec::Vec<u8>
 pub fn oraclemcp_driver_cx_protocol::thin::encode_number_text(&str) -> oraclemcp_driver_cx_protocol::Result<alloc::vec::Vec<u8>>
+pub fn oraclemcp_driver_cx_protocol::thin::fast_auth_response_is_complete(&[u8], oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<bool>
 pub fn oraclemcp_driver_cx_protocol::thin::image_begin(bool) -> alloc::vec::Vec<u8>
 pub fn oraclemcp_driver_cx_protocol::thin::image_finalize(&mut [u8]) -> oraclemcp_driver_cx_protocol::Result<()>
 pub fn oraclemcp_driver_cx_protocol::thin::image_write_length(&mut alloc::vec::Vec<u8>, usize) -> oraclemcp_driver_cx_protocol::Result<()>
@@ -1643,6 +1646,7 @@ pub fn oraclemcp_driver_cx_protocol::thin::output_bind(oraclemcp_driver_cx_proto
 pub fn oraclemcp_driver_cx_protocol::thin::pack_bindvalue_into_image(&mut alloc::vec::Vec<u8>, &oraclemcp_driver_cx_protocol::thin::BindValue, u8, oraclemcp_driver_cx_protocol::thin::DbTimeZone) -> oraclemcp_driver_cx_protocol::Result<()>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_accept_payload(&[u8]) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::AcceptInfo>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_auth_response(&[u8]) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::AuthResponse>
+pub fn oraclemcp_driver_cx_protocol::thin::parse_auth_response_for_version(&[u8], u8, oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::AuthResponse>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_auth_response_with_limits(&[u8], oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::AuthResponse>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_data_types_response_without_time_zone(&[u8], oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::AuthResponse>
 pub fn oraclemcp_driver_cx_protocol::thin::parse_define_fetch_response_borrowed_with_limits(&[u8], oraclemcp_driver_cx_protocol::thin::ClientCapabilities, &[oraclemcp_driver_cx_protocol::thin::ColumnMetadata], core::option::Option<&[core::option::Option<oraclemcp_driver_cx_protocol::thin::QueryValue>]>, oraclemcp_driver_cx_protocol::wire::ProtocolLimits) -> oraclemcp_driver_cx_protocol::Result<oraclemcp_driver_cx_protocol::thin::BorrowedFetchResult>
@@ -2049,6 +2053,7 @@ pub oraclemcp_driver_cx_protocol::ProtocolError::ValueTooLarge::column_name: all
 pub oraclemcp_driver_cx_protocol::ProtocolError::ValueTooLarge::max_size: u32
 pub oraclemcp_driver_cx_protocol::ProtocolError::ValueTooLarge::row_num: u64
 impl oraclemcp_driver_cx_protocol::ProtocolError
+pub fn oraclemcp_driver_cx_protocol::ProtocolError::is_incomplete_response(&self) -> bool
 pub fn oraclemcp_driver_cx_protocol::ProtocolError::resource_limit(&self) -> core::option::Option<oraclemcp_driver_cx_protocol::ResourceLimit>
 impl core::error::Error for oraclemcp_driver_cx_protocol::ProtocolError
 impl core::fmt::Debug for oraclemcp_driver_cx_protocol::ProtocolError

@@ -181,6 +181,10 @@ pub enum VectorFormat {
 /// execute round trip prefetched (possibly zero rows — an empty result still
 /// yields exactly one zero-length batch), then one batch per fetch round trip
 /// of `batch_size` rows.
+///
+/// To give the fetch up early, call [`RecordBatchFetch::close`]. If it is only
+/// dropped, its cursor stays open until the connection executes the next
+/// statement.
 #[derive(Debug)]
 pub struct RecordBatchFetch {
     schema: SchemaRef,
@@ -190,6 +194,16 @@ pub struct RecordBatchFetch {
     pending: Option<Vec<Vec<Option<QueryValue>>>>,
     last_row: Option<Vec<Option<QueryValue>>>,
     more_rows: bool,
+    dropped_cursors: crate::DroppedCursors,
+}
+
+/// Leaves the cursor to the connection, which closes it at its next execute.
+impl Drop for RecordBatchFetch {
+    fn drop(&mut self) {
+        if self.cursor_id != 0 {
+            crate::lock_dropped_cursors(&self.dropped_cursors).push(self.cursor_id);
+        }
+    }
 }
 
 impl RecordBatchFetch {
@@ -206,6 +220,9 @@ impl RecordBatchFetch {
         connection: &mut crate::Connection,
     ) -> crate::Result<Option<RecordBatch>> {
         if let Some(rows) = self.pending.take() {
+            if !self.more_rows {
+                self.close(connection);
+            }
             self.last_row = rows.last().cloned();
             let batch = build_record_batch_with_schema(self.schema.clone(), &self.columns, &rows)?;
             return Ok(Some(batch));
@@ -231,6 +248,9 @@ impl RecordBatchFetch {
                 }
             };
             self.more_rows = result.more_rows;
+            if !self.more_rows {
+                self.close(connection);
+            }
             if result.rows.is_empty() {
                 continue;
             }
@@ -240,6 +260,17 @@ impl RecordBatchFetch {
             return Ok(Some(batch));
         }
         Ok(None)
+    }
+
+    /// Hands the cursor back to `connection`, which must be the one that opened
+    /// it, so that the same statement can use it again. Useful when the fetch
+    /// is given up early: a dropped fetch keeps its cursor until the connection
+    /// executes the next statement. [`Self::next_batch`] does this after the
+    /// last page.
+    pub fn close(&mut self, connection: &mut crate::Connection) {
+        connection.release_cursor(std::mem::take(&mut self.cursor_id));
+        self.pending = None;
+        self.more_rows = false;
     }
 }
 
@@ -342,7 +373,8 @@ impl crate::Connection {
             .await?;
         let columns = std::mem::take(&mut result.columns);
         let cursor_id = result.cursor_id;
-        let schema = Arc::new(arrow_schema_for_columns(&columns, options)?);
+        let schema = arrow_schema_for_columns(&columns, options).map_err(Into::into);
+        let schema = Arc::new(self.close_cursor_on_error(cursor_id, schema)?);
 
         // Dense fixed-dimension VECTOR columns (FixedSizeList) ARE columnar-
         // handled (bead rust-oracledb-0mk): they stream straight into a
@@ -361,18 +393,25 @@ impl crate::Connection {
                 more_rows = fetched.more_rows;
                 rows.extend(fetched.rows);
             }
+            self.release_cursor(cursor_id);
             return Ok(build_record_batch_with_schema(schema, &columns, &rows)?);
         }
 
         let capacity = result.rows.len().max(size as usize);
         // `columnar_supported` upstream guarantees every column builds; surface a
         // future guard/builder mismatch as an error instead of panicking.
-        let mut builder = ColumnarBatchBuilder::new(schema, columns.clone(), capacity).ok_or(
-            ArrowConversionError::NotImplemented("columnar path does not support this column type"),
-        )?;
+        let builder =
+            ColumnarBatchBuilder::new(schema, columns.clone(), capacity).ok_or_else(|| {
+                ArrowConversionError::NotImplemented(
+                    "columnar path does not support this column type",
+                )
+                .into()
+            });
+        let mut builder = self.close_cursor_on_error(cursor_id, builder)?;
 
         // First page arrived owned from the execute round trip.
-        builder.append_owned(&result.rows)?;
+        let appended = builder.append_owned(&result.rows).map_err(Into::into);
+        self.close_cursor_on_error(cursor_id, appended)?;
         let mut more_rows = result.more_rows;
         // Track the last owned row so duplicate-column compression on the next
         // page resolves against it (mirrors the row path's `previous` seed). The
@@ -425,7 +464,8 @@ impl crate::Connection {
         require_result_set(&result.columns)?;
         self.establish_cold_define(cx, warm, &mut result, size)
             .await?;
-        let schema = Arc::new(arrow_schema_for_columns(&result.columns, options)?);
+        let schema = arrow_schema_for_columns(&result.columns, options).map_err(Into::into);
+        let schema = Arc::new(self.close_cursor_on_error(result.cursor_id, schema)?);
         Ok(RecordBatchFetch {
             schema,
             columns: result.columns,
@@ -434,6 +474,7 @@ impl crate::Connection {
             pending: Some(result.rows),
             last_row: None,
             more_rows: result.more_rows,
+            dropped_cursors: self.dropped_cursors.clone(),
         })
     }
 }
@@ -550,11 +591,15 @@ mod tests {
                 pending: None,
                 last_row: None,
                 more_rows: true,
+                dropped_cursors: connection.dropped_cursors.clone(),
             };
             let error = fetch.next_batch(cx, connection).await.expect_err("refused");
             assert!(error.to_string().contains("named region"), "{error}");
             let next = fetch.next_batch(cx, connection).await;
             assert!(matches!(next, Ok(None)), "{next:?}");
+            // The server already closed this one with the error.
+            drop(fetch);
+            assert!(crate::lock_dropped_cursors(&connection.dropped_cursors).is_empty());
             Ok(())
         })?;
         Ok(())

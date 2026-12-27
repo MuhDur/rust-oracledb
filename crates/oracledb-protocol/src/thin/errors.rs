@@ -53,11 +53,12 @@ pub(crate) fn encode_rowid(
     Some(out)
 }
 
+/// For the connect phase, where the server's version can still be unknown.
 pub(crate) fn parse_server_error(
     reader: &mut TtcReader<'_>,
-    ttc_field_version: u8,
+    ttc_field_version: Option<u8>,
 ) -> Result<Option<String>> {
-    let info = parse_server_error_info(reader, ttc_field_version)?;
+    let info = read_server_error(reader, ttc_field_version)?;
     if info.number == 0 {
         Ok(None)
     } else if info.message.is_empty() {
@@ -70,6 +71,13 @@ pub(crate) fn parse_server_error(
 pub(crate) fn parse_server_error_info(
     reader: &mut TtcReader<'_>,
     ttc_field_version: u8,
+) -> Result<ServerErrorInfo> {
+    read_server_error(reader, Some(ttc_field_version))
+}
+
+fn read_server_error(
+    reader: &mut TtcReader<'_>,
+    ttc_field_version: Option<u8>,
 ) -> Result<ServerErrorInfo> {
     let call_status = reader.read_ub4()?;
     let _seq = reader.read_ub2()?;
@@ -142,9 +150,13 @@ pub(crate) fn parse_server_error_info(
 
     let error_number = reader.read_ub4()?;
     let row_count = reader.read_ub8()?;
-    if version_gates::reads_error_sql_type_and_checksum(ttc_field_version)
-        || (reader.remaining() > 2 && reader.peek_u8()? == 0)
-    {
+    let has_sql_type_and_checksum = match ttc_field_version {
+        Some(version) => version_gates::reads_error_sql_type_and_checksum(version),
+        // An error has a text, and its length is not zero.
+        None if error_number != 0 => reader.peek_u8()? == 0,
+        None => reader.remaining() > 1 && reader.peek_u8()? == 0,
+    };
+    if has_sql_type_and_checksum {
         let _sql_type = reader.read_ub4()?;
         let _server_checksum = reader.read_ub4()?;
     }
@@ -317,9 +329,6 @@ mod boundary_tests {
     // this offline test pins the exact boundary: a matched parse consumes the
     // error record exactly, and reading it one version off misaligns the
     // trailing message (fails closed or leaves the wire unconsumed).
-    //
-    // The reference also has an in-band fallback (`|| next byte == 0`), so the
-    // fixture uses a non-zero sql-type byte to isolate the pure version gate.
     fn error_info_bytes(fv: u8) -> Vec<u8> {
         let mut w = TtcWriter::new();
         w.write_ub4(0); // call status
@@ -349,7 +358,7 @@ mod boundary_tests {
         w.write_ub4(942); // real error number (non-zero => message follows)
         w.write_ub8(0); // row count
         if fv >= TNS_CCAP_FIELD_VERSION_20_1 {
-            w.write_ub4(1); // sql type (non-zero first byte => no in-band fallback)
+            w.write_ub4(1); // sql type
             w.write_ub4(0); // server checksum
         }
         w.write_bytes_with_length(b"boom").expect("message"); // short-form message

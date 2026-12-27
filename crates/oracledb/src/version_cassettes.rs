@@ -90,6 +90,7 @@
 //! server-assigned id, so the model already covers it — only the capture scenario
 //! is unwritten.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -759,7 +760,10 @@ fn loopback_for_replay(
         in_use_cursors: HashSet::new(),
         lob_prefetch_cursors: BTreeSet::new(),
         copied_cursors: HashSet::new(),
+        failed_cursors: HashSet::new(),
         cursors_to_close: Vec::new(),
+        executing: None,
+        dropped_cursors: crate::DroppedCursors::default(),
         sessionless_data: None,
         notification_buffer: Vec::new(),
         notification_header_consumed: false,
@@ -1340,6 +1344,34 @@ fn replay_postauth(
     scenario: PostAuthScenario,
     mode: &ReplayMode,
 ) -> Result<Option<String>> {
+    let (value, audit) = replay_postauth_audited(
+        sliced,
+        capabilities,
+        ttc_seq_num,
+        supports_end_of_response,
+        supports_oob,
+        sdu,
+        scenario,
+        mode,
+    )?;
+    audit
+        .assert_finished()
+        .map_err(|e| Error::Runtime(format!("post-auth replay audit: {e}")))?;
+    Ok(value)
+}
+
+/// [`replay_postauth`] without the check that nothing is left of the recording.
+#[allow(clippy::too_many_arguments)]
+fn replay_postauth_audited(
+    sliced: &[u8],
+    capabilities: oracledb_protocol::thin::ClientCapabilities,
+    ttc_seq_num: u8,
+    supports_end_of_response: bool,
+    supports_oob: bool,
+    sdu: usize,
+    scenario: PostAuthScenario,
+    mode: &ReplayMode,
+) -> Result<(Option<String>, transport::ReplayAudit)> {
     let write_mode = match mode {
         ReplayMode::Check => ReplayWriteMode::Check,
         ReplayMode::DecodedAssert { .. } => ReplayWriteMode::Ignore,
@@ -1381,11 +1413,7 @@ fn replay_postauth(
         let recorded = client_write_stream(sliced)?;
         assert_masked_writes_match(&produced, &recorded, id_lengths)?;
     }
-
-    audit
-        .assert_finished()
-        .map_err(|e| Error::Runtime(format!("post-auth replay audit: {e}")))?;
-    Ok(value)
+    Ok((value, audit))
 }
 
 fn build_postauth_manifest(
@@ -1770,6 +1798,140 @@ fn replay_postauth_scenario_offline(scenario: PostAuthScenario) {
         "{} replay failures: {failures:?}",
         scenario.suffix()
     );
+}
+
+// ---- packet boundaries (offline, no database) ------------------------------
+//
+// The server decides where a response is cut into packets. The driver must not
+// notice, above all before 23ai, where it finds the end by reading the response.
+
+/// The recorded server bytes with each DATA packet cut up by `cut`. It gets how
+/// many bytes of the content are done and how many are left, and returns the
+/// length of the next piece.
+fn recut(cassette_bytes: &[u8], cut: impl Fn(usize, usize) -> usize) -> Vec<u8> {
+    let mut out: Vec<cassette::Frame> = Vec::new();
+    let mut unread = Vec::new();
+    for frame in cassette::decode_all(cassette_bytes).expect("recorded frames") {
+        if frame.direction == Direction::ClientToServer {
+            assert!(unread.is_empty(), "a request inside a packet");
+            out.push(frame);
+            continue;
+        }
+        unread.extend_from_slice(&frame.bytes);
+        while let Some(length) = unread.first_chunk::<4>() {
+            let length = u32::from_be_bytes(*length) as usize;
+            if unread.len() < length {
+                break;
+            }
+            let packet = unread.drain(..length).collect::<Vec<u8>>();
+            let mut bytes = Vec::new();
+            if packet[4] == crate::TNS_PACKET_TYPE_DATA {
+                let (head, mut content) = packet.split_at(10);
+                while !content.is_empty() {
+                    let (piece, rest) =
+                        content.split_at(cut(packet.len() - 10 - content.len(), content.len()));
+                    let length = u32::try_from(10 + piece.len()).expect("length");
+                    bytes.extend_from_slice(&length.to_be_bytes());
+                    bytes.extend_from_slice(&head[4..8]);
+                    // The flags speak of the end of the response.
+                    bytes.extend_from_slice(if rest.is_empty() { &head[8..] } else { &[0, 0] });
+                    bytes.extend_from_slice(piece);
+                    content = rest;
+                }
+            } else {
+                bytes = packet;
+            }
+            out.push(cassette::Frame {
+                bytes,
+                ..frame.clone()
+            });
+        }
+    }
+    assert!(unread.is_empty(), "half a packet at the end");
+    reencode_frames(&out)
+}
+
+/// Every recorded session gives the same result however its responses are cut:
+/// in two at each byte, and into packets of 1 and of 7 bytes. Oracle 21c still
+/// got the end-of-response capability in these recordings, so its answers end
+/// with a marker that is sometimes alone in the last packet.
+#[test]
+fn recorded_sessions_do_not_depend_on_packet_boundaries() {
+    for scenario in [
+        PostAuthScenario::ExecuteSelect,
+        PostAuthScenario::LobBlob,
+        PostAuthScenario::AqRawRoundTrip,
+        PostAuthScenario::DplLoadReadback,
+    ] {
+        for lane in postauth_lanes() {
+            if !scenario.applies_to_lane(lane.id)
+                || !postauth_cassette_path(lane.id, scenario).exists()
+            {
+                continue;
+            }
+            let fx = read_postauth_fixture(lane.id, scenario).expect("fixture");
+            let check = |what: String, bytes: Vec<u8>| {
+                let what = format!("{} {}, {what}", lane.id, scenario.suffix());
+                let (value, audit) = replay_postauth_audited(
+                    &bytes,
+                    fx.caps,
+                    fx.ttc_seq_num,
+                    fx.supports_end_of_response,
+                    fx.supports_oob,
+                    fx.sdu,
+                    scenario,
+                    &scenario.replay_mode(),
+                )
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert_eq!(value.as_deref(), Some(fx.expected_value.as_str()), "{what}");
+                match audit.assert_finished() {
+                    Ok(()) => {}
+                    // The marker of the last answer, which no request follows.
+                    Err(transport::ReplayAuditError::UnreadFrames {
+                        frames: 1,
+                        bytes: 11,
+                    }) if lane.id == "xe21" => {}
+                    Err(error) => panic!("{what}: {error}"),
+                }
+            };
+            let longest = Cell::new(0);
+            recut(&fx.cassette_bytes, |_, left| {
+                longest.set(longest.get().max(left));
+                left
+            });
+            for at in 1..=longest.get() {
+                check(
+                    format!("cut after {at} bytes"),
+                    recut(&fx.cassette_bytes, |done, left| {
+                        if done == 0 {
+                            left.min(at)
+                        } else {
+                            left
+                        }
+                    }),
+                );
+                check(
+                    format!("the last {at} bytes apart"),
+                    recut(&fx.cassette_bytes, |done, left| {
+                        if done == 0 && at < left {
+                            left - at
+                        } else {
+                            left
+                        }
+                    }),
+                );
+            }
+            // A server with the end-of-response protocol never sends a single
+            // byte 29 other than to end the response.
+            let smallest = if fx.supports_end_of_response { 2 } else { 1 };
+            for size in [smallest, 7] {
+                check(
+                    format!("packets of {size}"),
+                    recut(&fx.cassette_bytes, |_, left| left.min(size)),
+                );
+            }
+        }
+    }
 }
 
 // ---- decoded-assert proof (bead iec3.1.32, offline, no database) ----------

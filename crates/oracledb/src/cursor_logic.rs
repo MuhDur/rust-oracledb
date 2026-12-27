@@ -129,7 +129,7 @@ impl ExecutemanyManager {
 /// NULLs are not outputs. An IN OUT bind returns a value per execution (the
 /// server flags it `TNS_BIND_DIR_INPUT_OUTPUT`), so it must force the same
 /// per-row accumulation an OUT bind does.
-fn bind_value_is_output(value: &BindValue) -> bool {
+pub(crate) fn bind_value_is_output(value: &BindValue) -> bool {
     matches!(
         value,
         BindValue::Output { .. }

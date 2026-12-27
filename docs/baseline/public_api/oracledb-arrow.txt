@@ -83,10 +83,13 @@ impl core::fmt::Debug for oraclemcp_driver_cx::arrow::ArrowFetchOptions
 pub fn oraclemcp_driver_cx::arrow::ArrowFetchOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct oraclemcp_driver_cx::arrow::RecordBatchFetch
 impl oraclemcp_driver_cx::arrow::RecordBatchFetch
+pub fn oraclemcp_driver_cx::arrow::RecordBatchFetch::close(&mut self, &mut oraclemcp_driver_cx::Connection)
 pub async fn oraclemcp_driver_cx::arrow::RecordBatchFetch::next_batch(&mut self, &asupersync::cx::cx::Cx, &mut oraclemcp_driver_cx::Connection) -> oraclemcp_driver_cx::Result<core::option::Option<arrow_array::record_batch::RecordBatch>>
 pub fn oraclemcp_driver_cx::arrow::RecordBatchFetch::schema(&self) -> arrow_schema::schema::SchemaRef
 impl core::fmt::Debug for oraclemcp_driver_cx::arrow::RecordBatchFetch
 pub fn oraclemcp_driver_cx::arrow::RecordBatchFetch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for oraclemcp_driver_cx::arrow::RecordBatchFetch
+pub fn oraclemcp_driver_cx::arrow::RecordBatchFetch::drop(&mut self)
 pub fn oraclemcp_driver_cx::arrow::arrow_define_columns(&[oraclemcp_driver_cx_protocol::thin::types::ColumnMetadata]) -> alloc::vec::Vec<oraclemcp_driver_cx_protocol::thin::types::ColumnMetadata>
 pub fn oraclemcp_driver_cx::arrow::arrow_schema_for_columns(&[oraclemcp_driver_cx_protocol::thin::types::ColumnMetadata], &oraclemcp_driver_cx::arrow::ArrowFetchOptions) -> core::result::Result<arrow_schema::schema::Schema, oraclemcp_driver_cx::arrow::ArrowConversionError>
 pub fn oraclemcp_driver_cx::arrow::arrow_type_name(&arrow_schema::datatype::DataType) -> alloc::string::String
@@ -489,6 +492,7 @@ pub async fn oraclemcp_driver_cx::Connection::fetch_record_batches(&mut self, &a
 impl oraclemcp_driver_cx::Connection
 pub async fn oraclemcp_driver_cx::Connection::into_query_stream<'p>(self, &asupersync::cx::cx::Cx, &str, impl core::convert::Into<oraclemcp_driver_cx::Params<'p>>) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx::OwnedRowStream>
 pub async fn oraclemcp_driver_cx::Connection::into_row_stream<'q>(self, &asupersync::cx::cx::Cx, oraclemcp_driver_cx::Query<'q>) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx::OwnedRowStream>
+pub async fn oraclemcp_driver_cx::Connection::try_into_row_stream<'q>(self, &asupersync::cx::cx::Cx, oraclemcp_driver_cx::Query<'q>) -> core::result::Result<oraclemcp_driver_cx::OwnedRowStream, oraclemcp_driver_cx::RowStreamStartError>
 impl core::fmt::Debug for oraclemcp_driver_cx::Connection
 pub fn oraclemcp_driver_cx::Connection::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub trait oraclemcp_driver_cx::prelude::FromRow: core::marker::Sized
@@ -738,6 +742,7 @@ pub oraclemcp_driver_cx::Error::ConnectRedirectLoop(u8)
 pub oraclemcp_driver_cx::Error::ConnectResendLoop(u8)
 pub oraclemcp_driver_cx::Error::ConnectionClosed(alloc::string::String)
 pub oraclemcp_driver_cx::Error::Conversion(oraclemcp_driver_cx::ConversionError)
+pub oraclemcp_driver_cx::Error::CursorFailed(u32)
 pub oraclemcp_driver_cx::Error::FastAuthRequired
 pub oraclemcp_driver_cx::Error::IamTokenProofOfPossession
 pub oraclemcp_driver_cx::Error::InvalidRedirectData(alloc::string::String)
@@ -775,6 +780,8 @@ impl core::convert::From<oraclemcp_driver_cx::BindError> for oraclemcp_driver_cx
 pub fn oraclemcp_driver_cx::Error::from(oraclemcp_driver_cx::BindError) -> Self
 impl core::convert::From<oraclemcp_driver_cx::ConversionError> for oraclemcp_driver_cx::Error
 pub fn oraclemcp_driver_cx::Error::from(oraclemcp_driver_cx::ConversionError) -> Self
+impl core::convert::From<oraclemcp_driver_cx::RowStreamStartError> for oraclemcp_driver_cx::Error
+pub fn oraclemcp_driver_cx::Error::from(oraclemcp_driver_cx::RowStreamStartError) -> Self
 impl core::convert::From<oraclemcp_driver_cx::arrow::ArrowConversionError> for oraclemcp_driver_cx::Error
 pub fn oraclemcp_driver_cx::Error::from(oraclemcp_driver_cx::arrow::ArrowConversionError) -> Self
 impl core::convert::From<oraclemcp_driver_cx_protocol::ProtocolError> for oraclemcp_driver_cx::Error
@@ -1319,6 +1326,7 @@ pub async fn oraclemcp_driver_cx::Connection::fetch_record_batches(&mut self, &a
 impl oraclemcp_driver_cx::Connection
 pub async fn oraclemcp_driver_cx::Connection::into_query_stream<'p>(self, &asupersync::cx::cx::Cx, &str, impl core::convert::Into<oraclemcp_driver_cx::Params<'p>>) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx::OwnedRowStream>
 pub async fn oraclemcp_driver_cx::Connection::into_row_stream<'q>(self, &asupersync::cx::cx::Cx, oraclemcp_driver_cx::Query<'q>) -> oraclemcp_driver_cx::Result<oraclemcp_driver_cx::OwnedRowStream>
+pub async fn oraclemcp_driver_cx::Connection::try_into_row_stream<'q>(self, &asupersync::cx::cx::Cx, oraclemcp_driver_cx::Query<'q>) -> core::result::Result<oraclemcp_driver_cx::OwnedRowStream, oraclemcp_driver_cx::RowStreamStartError>
 impl core::fmt::Debug for oraclemcp_driver_cx::Connection
 pub fn oraclemcp_driver_cx::Connection::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct oraclemcp_driver_cx::DbmsOutput
@@ -1584,6 +1592,18 @@ pub fn oraclemcp_driver_cx::Row::eq(&self, &oraclemcp_driver_cx::Row) -> bool
 impl core::fmt::Debug for oraclemcp_driver_cx::Row
 pub fn oraclemcp_driver_cx::Row::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for oraclemcp_driver_cx::Row
+pub struct oraclemcp_driver_cx::RowStreamStartError
+impl oraclemcp_driver_cx::RowStreamStartError
+pub fn oraclemcp_driver_cx::RowStreamStartError::error(&self) -> &oraclemcp_driver_cx::Error
+pub fn oraclemcp_driver_cx::RowStreamStartError::into_parts(self) -> (oraclemcp_driver_cx::Connection, oraclemcp_driver_cx::Error)
+impl core::convert::From<oraclemcp_driver_cx::RowStreamStartError> for oraclemcp_driver_cx::Error
+pub fn oraclemcp_driver_cx::Error::from(oraclemcp_driver_cx::RowStreamStartError) -> Self
+impl core::error::Error for oraclemcp_driver_cx::RowStreamStartError
+pub fn oraclemcp_driver_cx::RowStreamStartError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for oraclemcp_driver_cx::RowStreamStartError
+pub fn oraclemcp_driver_cx::RowStreamStartError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for oraclemcp_driver_cx::RowStreamStartError
+pub fn oraclemcp_driver_cx::RowStreamStartError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct oraclemcp_driver_cx::Rows<'conn>
 impl oraclemcp_driver_cx::Rows<'_>
 pub fn oraclemcp_driver_cx::Rows<'_>::batch(&self) -> &[oraclemcp_driver_cx::Row]

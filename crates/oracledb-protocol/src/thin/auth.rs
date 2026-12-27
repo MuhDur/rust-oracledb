@@ -395,85 +395,107 @@ pub fn classic_connect_response_is_complete(
     payload: &[u8],
     limits: ProtocolLimits,
 ) -> Result<bool> {
-    connect_response_is_complete(payload, limits, true)
+    connect_response_is_complete(payload, limits, ConnectAnswer::DEFAULT)
 }
 
-/// [`classic_connect_response_is_complete`] for the answer to
-/// [`build_data_types_payload`]`(false)`, which has no time zone in front of
-/// its type table.
+/// [`classic_connect_response_is_complete`] for the answer to a
+/// [`build_data_types_payload`] that did not ask for the time zone, which then
+/// is not in front of the type table.
 pub fn data_types_response_without_time_zone_is_complete(
     payload: &[u8],
     limits: ProtocolLimits,
 ) -> Result<bool> {
-    connect_response_is_complete(payload, limits, false)
+    connect_response_is_complete(
+        payload,
+        limits,
+        ConnectAnswer {
+            asked_db_time_zone: false,
+            ..ConnectAnswer::DEFAULT
+        },
+    )
+}
+
+/// [`classic_connect_response_is_complete`] for the answers after the protocol
+/// message, which tells the server's version.
+pub fn auth_response_is_complete(
+    payload: &[u8],
+    ttc_field_version: u8,
+    limits: ProtocolLimits,
+) -> Result<bool> {
+    connect_response_is_complete(
+        payload,
+        limits,
+        ConnectAnswer {
+            ttc_field_version: Some(ttc_field_version),
+            ..ConnectAnswer::DEFAULT
+        },
+    )
+}
+
+/// [`classic_connect_response_is_complete`] for the answer to the fast-auth
+/// bundle, which starts with the answers to the messages inside it.
+pub fn fast_auth_response_is_complete(payload: &[u8], limits: ProtocolLimits) -> Result<bool> {
+    connect_response_is_complete(
+        payload,
+        limits,
+        ConnectAnswer {
+            fast_auth: true,
+            ..ConnectAnswer::DEFAULT
+        },
+    )
+}
+
+/// What the driver knows about a connect response before it reads it.
+#[derive(Clone, Copy)]
+struct ConnectAnswer {
+    asked_db_time_zone: bool,
+    /// `None` until the protocol message has told it.
+    ttc_field_version: Option<u8>,
+    fast_auth: bool,
+}
+
+impl ConnectAnswer {
+    const DEFAULT: Self = Self {
+        asked_db_time_zone: true,
+        ttc_field_version: None,
+        fast_auth: false,
+    };
 }
 
 fn connect_response_is_complete(
     payload: &[u8],
     limits: ProtocolLimits,
-    asked_db_time_zone: bool,
+    answer: ConnectAnswer,
 ) -> Result<bool> {
-    let Ok(mut reader) = TtcReader::with_limits(payload, limits) else {
-        return Ok(false);
-    };
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
-        let terminal = match message_type {
-            TNS_MSG_TYPE_PROTOCOL => match skip_protocol_message(&mut reader) {
-                Ok(_) => true,
-                Err(ProtocolError::TtcDecode(_)) => return Ok(false),
-                Err(err) => return Err(err),
-            },
-            TNS_MSG_TYPE_DATA_TYPES => {
-                match read_data_types_response(&mut reader, asked_db_time_zone) {
-                    Ok(_) => true,
-                    Err(ProtocolError::TtcDecode(_)) => return Ok(false),
-                    Err(err) => return Err(err),
-                }
-            }
-            TNS_MSG_TYPE_PARAMETER => match parse_return_parameters(&mut reader) {
-                Ok(_) => false,
-                Err(ProtocolError::TtcDecode(_)) => return Ok(false),
-                Err(err) => return Err(err),
-            },
-            TNS_MSG_TYPE_STATUS => {
-                let complete = reader.read_ub4().and_then(|_| reader.read_ub2());
-                match complete {
-                    Ok(_) => true,
-                    Err(ProtocolError::TtcDecode(_)) => return Ok(false),
-                    Err(err) => return Err(err),
-                }
-            }
-            TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => match skip_server_side_piggyback(&mut reader) {
-                Ok(_) => false,
-                Err(ProtocolError::TtcDecode(_)) => return Ok(false),
-                Err(err) => return Err(err),
-            },
-            TNS_MSG_TYPE_END_OF_RESPONSE => true,
-            TNS_MSG_TYPE_ERROR => match parse_server_error(&mut reader, 13) {
-                Ok(_) | Err(ProtocolError::ServerError(_)) => true,
-                Err(ProtocolError::TtcDecode(_)) => return Ok(false),
-                Err(err) => return Err(err),
-            },
-            _ => {
-                return Err(ProtocolError::UnknownMessageType {
-                    message_type,
-                    position: reader.position().saturating_sub(1),
-                })
-            }
-        };
-        if terminal {
-            return Ok(true);
-        }
+    match parse_connect_response(payload, limits, answer) {
+        Ok(_) | Err(ProtocolError::ServerError(_)) => Ok(true),
+        Err(error) if error.is_incomplete_response() => Ok(false),
+        Err(error) => Err(error),
     }
-    Ok(false)
 }
 
 pub fn parse_auth_response_with_limits(
     payload: &[u8],
     limits: ProtocolLimits,
 ) -> Result<AuthResponse> {
-    parse_connect_response(payload, limits, true)
+    parse_connect_response(payload, limits, ConnectAnswer::DEFAULT)
+}
+
+/// [`parse_auth_response_with_limits`] for the answers after the protocol
+/// message, which tells the server's version.
+pub fn parse_auth_response_for_version(
+    payload: &[u8],
+    ttc_field_version: u8,
+    limits: ProtocolLimits,
+) -> Result<AuthResponse> {
+    parse_connect_response(
+        payload,
+        limits,
+        ConnectAnswer {
+            ttc_field_version: Some(ttc_field_version),
+            ..ConnectAnswer::DEFAULT
+        },
+    )
 }
 
 /// [`parse_auth_response_with_limits`] for the answer to
@@ -482,31 +504,46 @@ pub fn parse_data_types_response_without_time_zone(
     payload: &[u8],
     limits: ProtocolLimits,
 ) -> Result<AuthResponse> {
-    parse_connect_response(payload, limits, false)
+    parse_connect_response(
+        payload,
+        limits,
+        ConnectAnswer {
+            asked_db_time_zone: false,
+            ..ConnectAnswer::DEFAULT
+        },
+    )
 }
 
 fn parse_connect_response(
     payload: &[u8],
     limits: ProtocolLimits,
-    asked_db_time_zone: bool,
+    answer: ConnectAnswer,
 ) -> Result<AuthResponse> {
+    let mut ttc_field_version = answer.ttc_field_version;
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut response = AuthResponse::default();
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             TNS_MSG_TYPE_PROTOCOL => {
                 if let Some((capabilities, announces_db_time_zone)) =
                     skip_protocol_message(&mut reader)?
                 {
+                    ttc_field_version = Some(capabilities.ttc_field_version);
                     response.capabilities = Some(capabilities);
                     response.announces_db_time_zone = announces_db_time_zone;
                 }
+                if !answer.fast_auth {
+                    reader.set_response_ended();
+                }
             }
             TNS_MSG_TYPE_DATA_TYPES => {
-                response.db_time_zone = read_data_types_response(&mut reader, asked_db_time_zone)?
-                    .map(DbTimeZone::from_wire)
-                    .transpose()?;
+                response.db_time_zone =
+                    read_data_types_response(&mut reader, answer.asked_db_time_zone)?
+                        .map(DbTimeZone::from_wire)
+                        .transpose()?;
+                if !answer.fast_auth {
+                    reader.set_response_ended();
+                }
             }
             TNS_MSG_TYPE_PARAMETER => {
                 let mut parsed = parse_return_parameters(&mut reader)?;
@@ -522,9 +559,8 @@ fn parse_connect_response(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
-                if let Some(message) = parse_server_error(&mut reader, 13)? {
+                if let Some(message) = parse_server_error(&mut reader, ttc_field_version)? {
                     return Err(ProtocolError::ServerError(message));
                 }
             }

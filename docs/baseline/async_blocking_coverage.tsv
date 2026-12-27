@@ -70,6 +70,7 @@ connection	oraclemcp_driver_cx::Connection	fetch_all_record_batch_columnar	oracl
 connection	oraclemcp_driver_cx::Connection	fetch_record_batches	oraclemcp_driver_cx::BlockingConnection	fetch_record_batches	covered	blocking twin present
 connection	oraclemcp_driver_cx::Connection	into_query_stream	oraclemcp_driver_cx::BlockingConnection	into_query_stream	exception	K10 OwnedRowStream is a futures_core::Stream, inherently async; a blocking caller uses BlockingConnection::query_all for eager owned rows.
 connection	oraclemcp_driver_cx::Connection	into_row_stream	oraclemcp_driver_cx::BlockingConnection	into_row_stream	exception	K10 OwnedRowStream is a futures_core::Stream, inherently async; a blocking caller uses BlockingConnection::query_all for eager owned rows.
+connection	oraclemcp_driver_cx::Connection	try_into_row_stream	oraclemcp_driver_cx::BlockingConnection	try_into_row_stream	exception	K10 OwnedRowStream is a futures_core::Stream, inherently async; a blocking caller uses BlockingConnection::query_all for eager owned rows.
 connection	oraclemcp_driver_cx::Connection	aq_deq_many	oraclemcp_driver_cx::BlockingConnection	aq_deq_many	covered	blocking twin present
 connection	oraclemcp_driver_cx::Connection	aq_deq_one	oraclemcp_driver_cx::BlockingConnection	aq_deq_one	covered	blocking twin present
 connection	oraclemcp_driver_cx::Connection	aq_enq_many	oraclemcp_driver_cx::BlockingConnection	aq_enq_many	covered	blocking twin present
@@ -141,6 +142,7 @@ connection	oraclemcp_driver_cx::Connection	fetch_all_record_batch_columnar	oracl
 connection	oraclemcp_driver_cx::Connection	fetch_record_batches	oraclemcp_driver_cx::BlockingConnection	fetch_record_batches	covered	blocking twin present
 connection	oraclemcp_driver_cx::Connection	into_query_stream	oraclemcp_driver_cx::BlockingConnection	into_query_stream	exception	K10 OwnedRowStream is a futures_core::Stream, inherently async; a blocking caller uses BlockingConnection::query_all for eager owned rows.
 connection	oraclemcp_driver_cx::Connection	into_row_stream	oraclemcp_driver_cx::BlockingConnection	into_row_stream	exception	K10 OwnedRowStream is a futures_core::Stream, inherently async; a blocking caller uses BlockingConnection::query_all for eager owned rows.
+connection	oraclemcp_driver_cx::Connection	try_into_row_stream	oraclemcp_driver_cx::BlockingConnection	try_into_row_stream	exception	K10 OwnedRowStream is a futures_core::Stream, inherently async; a blocking caller uses BlockingConnection::query_all for eager owned rows.
 rows	oraclemcp_driver_cx::Rows	collect	oraclemcp_driver_cx::BlockingRows	collect	covered	blocking twin present
 rows	oraclemcp_driver_cx::Rows	next_batch	oraclemcp_driver_cx::BlockingRows	next_batch	covered	blocking twin present
 rows	oraclemcp_driver_cx::Rows	scroll	oraclemcp_driver_cx::BlockingRows	scroll	covered	blocking twin present

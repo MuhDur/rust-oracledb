@@ -5,12 +5,12 @@
 driver continues under this crate name. Oracle maintains the official
 [`oracledb` crate](https://crates.io/crates/oracledb).
 
-**A pure-Rust, async, thin-mode Oracle Database driver.** A clean-room port of
-python-oracledb v4.0.1 thin mode that passes the reference's own test suite, with
-no Oracle Instant Client, no OCI, and no C library at runtime.
+**An async Oracle Database driver in pure Rust.** It follows the thin mode of
+python-oracledb 4.0.1 and needs no Oracle Instant Client, no OCI and no C library at
+runtime.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/MuhDur/rust-oracledb#license)
-[![Rust: nightly](https://img.shields.io/badge/rust-nightly-orange.svg)](https://www.rust-lang.org)
+[![Rust: stable](https://img.shields.io/badge/rust-stable-success.svg)](https://www.rust-lang.org)
 [![unsafe: forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/MuhDur/rust-oracledb)
 
 When building this driver as a dependency with `curve25519-dalek 4.1.3`,
@@ -21,11 +21,11 @@ workspace and oraclemcp both set it. See [RUSTSEC-2026-0620](https://rustsec.org
 `Cx` means **context**: operations carry `asupersync::Cx` for structured
 cancellation, deadlines, budgets, and scoped runtime capabilities.
 
-`oraclemcp-driver-cx` speaks the Oracle TNS/TTC wire protocol directly over TCP. You add the
-crate, point it at a listener, and connect: no Instant Client to install, no
-shared libraries to ship. It is a faithful re-implementation of the
-python-oracledb thin client, so its behaviour tracks that reference, verified by
-running python-oracledb's **own** thin-mode test suite against the Rust engine.
+`oraclemcp-driver-cx` speaks Oracle's network protocol (TNS/TTC) directly over TCP or
+TLS. Its original version ran python-oracledb's own thin-mode tests against Oracle
+23ai: 2,462 passed and 116 were skipped.
+
+It builds with stable Rust on Linux and macOS.
 
 > This is an independent project and is not affiliated with Oracle. "Oracle" and
 > "python-oracledb" are referenced here only to describe what this driver is
@@ -33,7 +33,6 @@ running python-oracledb's **own** thin-mode test suite against the Rust engine.
 
 ## Highlights
 
-- **GIL-free concurrent decode** — N connections decode the wire on N cores.
 - **Typed rows** — `#[derive(FromRow)]` with compile-checked field types.
 - **Structured errors and binds** — `Error::ora_code()` / `is_retryable()`,
   `FromSql` / `ToSql`, the `params!` macro, and compiler-style caret diagnostics
@@ -48,15 +47,14 @@ running python-oracledb's **own** thin-mode test suite against the Rust engine.
   (`with_access_token`).
 - **Tunable connection** — configurable statement-cache size
   (`ConnectOptions::with_statement_cache_size`, `0` disables caching).
-- **Tiny deployment** — a single static binary; `FROM scratch` images, no
-  interpreter, no native client.
-- **`#![forbid(unsafe_code)]`** in the driver and protocol crates; fuzzed and
-  OOM-closed by construction.
+- **Small deployment** — a program built for musl is one static file and runs in an
+  empty (`FROM scratch`) container image.
+- **`#![forbid(unsafe_code)]`** in the driver and protocol crates.
 
 ## Quick example
 
 ```rust
-use oraclemcp_driver_cx::{BlockingConnection, ConnectOptions, FromRow, QueryResultExt};
+use oraclemcp_driver_cx::{BlockingConnection, ConnectOptions, FromRow};
 use oraclemcp_driver_cx::protocol::ClientIdentity;
 
 #[derive(FromRow)]
@@ -130,8 +128,7 @@ its furthest phase; inspect it with `error.connect_phase()`.
 after printing a warning that the trace contains credential-derived material.
 Keep raw output in gitignored quarantine and do not share it.
 
-Full documentation, the parity methodology, performance numbers, deployment
-guide, and the safety audit live in the repository:
+More documentation and the changelog are in the repository:
 
 <https://github.com/MuhDur/rust-oracledb>
 

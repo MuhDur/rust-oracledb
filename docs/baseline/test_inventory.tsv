@@ -1,7 +1,7 @@
 path	test_markers
 crates/oracledb-protocol/src/capabilities.rs	2
 crates/oracledb-protocol/src/crypto.rs	13
-crates/oracledb-protocol/src/dpl.rs	23
+crates/oracledb-protocol/src/dpl.rs	24
 crates/oracledb-protocol/src/lib.rs	3
 crates/oracledb-protocol/src/net/cassette.rs	9
 crates/oracledb-protocol/src/net/connectstring/mod.rs	30
@@ -13,12 +13,12 @@ crates/oracledb-protocol/src/sql.rs	22
 crates/oracledb-protocol/src/thin/aq.rs	18
 crates/oracledb-protocol/src/thin/auth.rs	5
 crates/oracledb-protocol/src/thin/bind.rs	8
-crates/oracledb-protocol/src/thin/codecs.rs	17
+crates/oracledb-protocol/src/thin/codecs.rs	18
 crates/oracledb-protocol/src/thin/connect.rs	6
 crates/oracledb-protocol/src/thin/dbobject.rs	11
 crates/oracledb-protocol/src/thin/errors.rs	3
 crates/oracledb-protocol/src/thin/execute.rs	5
-crates/oracledb-protocol/src/thin/fetch.rs	42
+crates/oracledb-protocol/src/thin/fetch.rs	45
 crates/oracledb-protocol/src/thin/mod.rs	32
 crates/oracledb-protocol/src/thin/number.rs	7
 crates/oracledb-protocol/src/thin/proptests.rs	25
@@ -39,6 +39,7 @@ crates/oracledb-protocol/tests/borrowed_alloc_count.rs	1
 crates/oracledb-protocol/tests/codec_properties.rs	13
 crates/oracledb-protocol/tests/connect_descriptor_golden.rs	5
 crates/oracledb-protocol/tests/container_switch_golden.rs	2
+crates/oracledb-protocol/tests/cut_responses.rs	13
 crates/oracledb-protocol/tests/dbobject_golden.rs	2
 crates/oracledb-protocol/tests/dpl_golden.rs	6
 crates/oracledb-protocol/tests/execute_payload_alloc.rs	1
@@ -62,7 +63,7 @@ crates/oracledb/src/arrow/ipc.rs	1
 crates/oracledb/src/arrow/mod.rs	41
 crates/oracledb/src/cursor_logic.rs	14
 crates/oracledb/src/iam_pop.rs	3
-crates/oracledb/src/lib.rs	192
+crates/oracledb/src/lib.rs	209
 crates/oracledb/src/lob_stream.rs	8
 crates/oracledb/src/obs.rs	9
 crates/oracledb/src/pool.rs	35
@@ -81,7 +82,7 @@ crates/oracledb/src/soda/qbe.rs	23
 crates/oracledb/src/sql_convert.rs	42
 crates/oracledb/src/tls.rs	26
 crates/oracledb/src/transport.rs	23
-crates/oracledb/src/version_cassettes.rs	13
+crates/oracledb/src/version_cassettes.rs	14
 crates/oracledb/tests/access_token.rs	5
 crates/oracledb/tests/arrow_columnar_alloc.rs	1
 crates/oracledb/tests/arrow_columnar_diff.rs	10
@@ -108,12 +109,13 @@ crates/oracledb/tests/live_lob_stream.rs	2
 crates/oracledb/tests/live_named_bind_timeout.rs	2
 crates/oracledb/tests/live_object_decode.rs	2
 crates/oracledb/tests/live_object_precision_scale.rs	2
-crates/oracledb/tests/live_owned_row_stream.rs	7
+crates/oracledb/tests/live_owned_row_stream.rs	8
 crates/oracledb/tests/live_ref_cursor.rs	3
+crates/oracledb/tests/live_response_boundaries.rs	6
 crates/oracledb/tests/live_retry.rs	1
 crates/oracledb/tests/live_routine_inout.rs	2
 crates/oracledb/tests/live_soda.rs	9
-crates/oracledb/tests/live_statement_cache.rs	11
+crates/oracledb/tests/live_statement_cache.rs	18
 crates/oracledb/tests/live_timestamp_ltz.rs	1
 crates/oracledb/tests/live_tpc_single_rm.rs	2
 crates/oracledb/tests/live_transport_failover.rs	3

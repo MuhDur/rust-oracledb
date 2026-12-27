@@ -15,9 +15,10 @@ extern crate oraclemcp_driver_cx_protocol as oracledb_protocol;
 use oracledb_protocol::thin::{
     build_begin_pipeline_piggyback, build_end_pipeline_payload_with_seq,
     build_execute_payload_with_bind_rows_with_seq_and_token,
-    build_function_payload_with_seq_and_token, parse_query_response, BindValue, ClientCapabilities,
-    QueryValue, TNS_FUNC_COMMIT, TNS_FUNC_PIPELINE_END, TNS_MSG_TYPE_END_OF_RESPONSE,
-    TNS_MSG_TYPE_FUNCTION, TNS_PIPELINE_MODE_ABORT_ON_ERROR, TNS_PIPELINE_MODE_CONTINUE_ON_ERROR,
+    build_function_payload_with_seq_and_token, parse_plain_function_response, parse_query_response,
+    BindValue, ClientCapabilities, QueryValue, TNS_FUNC_COMMIT, TNS_FUNC_PIPELINE_END,
+    TNS_MSG_TYPE_END_OF_RESPONSE, TNS_MSG_TYPE_FUNCTION, TNS_PIPELINE_MODE_ABORT_ON_ERROR,
+    TNS_PIPELINE_MODE_CONTINUE_ON_ERROR,
 };
 
 const TNS_PACKET_TYPE_DATA: u8 = 6;
@@ -279,6 +280,7 @@ fn abort_mode_responses_parse_with_tokens() {
 
     let commit = parse_query_response(&frames.responses[2], caps()).expect("commit response");
     assert_eq!(commit.token_num, Some(3));
+    parse_plain_function_response(&frames.responses[2], caps()).expect("commit as a function");
 
     let fetched = parse_query_response(&frames.responses[3], caps()).expect("fetchall response");
     assert_eq!(fetched.token_num, Some(4));

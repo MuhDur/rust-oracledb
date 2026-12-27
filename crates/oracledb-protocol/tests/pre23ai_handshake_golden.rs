@@ -252,10 +252,9 @@ fn data_types_response_without_time_zone_terminates_at_its_message() {
 fn malformed_database_time_zone_fails_instead_of_waiting() {
     let mut payload = fixture("data_types");
     payload[5] = 60 + 25; // hour field: 25 hours
-    assert!(
-        classic_connect_response_is_complete(&payload, ProtocolLimits::DEFAULT)
-            .expect("completion check")
-    );
+    let error = classic_connect_response_is_complete(&payload, ProtocolLimits::DEFAULT)
+        .expect_err("completion check");
+    assert!(!error.is_incomplete_response());
     assert!(parse_auth_response(&payload).is_err());
 }
 

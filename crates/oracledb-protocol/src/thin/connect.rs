@@ -127,6 +127,10 @@ pub fn build_fast_auth_phase_one_payload(
 const FAST_AUTH_PROTOCOL_MSG_START: usize = 4;
 const FAST_AUTH_PROTOCOL_MSG_END: usize = 23;
 const FAST_AUTH_DATA_TYPES_MSG_START: usize = 29;
+// In the data-types message, the message type, two charsets and the encoding
+// flags precede the two length-prefixed capability arrays; the time zone
+// follows them.
+const COMPILE_CAPS_LEN: usize = 6;
 
 fn fast_auth_prefix_slice(start: usize, end: Option<usize>) -> Result<Vec<u8>> {
     let prefix = Vec::from_hex(FAST_AUTH_PREFIX_HEX)
@@ -160,19 +164,47 @@ pub fn build_protocol_negotiation_payload() -> Result<Vec<u8>> {
 /// fast-auth bundle. Without, it is the message python-oracledb sends, for a
 /// server that does not announce the time zone capability
 /// ([`AuthResponse::announces_db_time_zone`]).
-pub fn build_data_types_payload(ask_db_time_zone: bool) -> Result<Vec<u8>> {
+///
+/// `end_of_response` is what the server's ACCEPT says
+/// ([`AcceptInfo::supports_end_of_response`]), see
+/// [`clear_end_of_response_capability`].
+pub fn build_data_types_payload(ask_db_time_zone: bool, end_of_response: bool) -> Result<Vec<u8>> {
     let mut payload = fast_auth_prefix_slice(FAST_AUTH_DATA_TYPES_MSG_START, None)?;
     debug_assert_eq!(payload.first(), Some(&TNS_MSG_TYPE_DATA_TYPES));
+    if !end_of_response {
+        clear_end_of_response(&mut payload)?;
+    }
     if !ask_db_time_zone {
-        // Message type, two charsets and the encoding flags precede the two
-        // length-prefixed capability arrays; the time zone follows them.
-        const COMPILE_CAPS_LEN: usize = 6;
         let runtime_caps_len = COMPILE_CAPS_LEN + 1 + usize::from(payload[COMPILE_CAPS_LEN]);
         let time_zone = runtime_caps_len + 1 + usize::from(payload[runtime_caps_len]);
         payload[runtime_caps_len + 1 + TNS_RCAP_TIME_ZONE] &= !TNS_RCAP_TIME_ZONE_SENT;
         payload.drain(time_zone..time_zone + ORA_TYPE_SIZE_INTERVAL_DS as usize);
     }
     Ok(payload)
+}
+
+/// Takes the end-of-response capability out of a fast-auth payload, for a server
+/// whose ACCEPT does not announce that protocol
+/// ([`AcceptInfo::supports_end_of_response`]).
+///
+/// python-oracledb sets this capability only when the server announces the
+/// protocol. Oracle 21c does not, but if the client claims the capability it
+/// ends each response with an extra END_OF_RESPONSE byte. The driver does not
+/// expect it there, and it can arrive in a packet of its own.
+pub fn clear_end_of_response_capability(fast_auth_payload: &mut [u8]) -> Result<()> {
+    clear_end_of_response(
+        fast_auth_payload
+            .get_mut(FAST_AUTH_DATA_TYPES_MSG_START..)
+            .unwrap_or_default(),
+    )
+}
+
+fn clear_end_of_response(data_types: &mut [u8]) -> Result<()> {
+    let ttc4 = data_types
+        .get_mut(COMPILE_CAPS_LEN + 1 + TNS_CCAP_TTC4)
+        .ok_or(ProtocolError::TtcDecode("data types message too short"))?;
+    *ttc4 &= !TNS_CCAP_END_OF_RESPONSE;
+    Ok(())
 }
 
 /// Standalone auth phase-one function message for the classic pre-23ai
@@ -440,9 +472,7 @@ pub(crate) fn skip_protocol_message(
 }
 
 /// Reads the data-types response and returns the database time zone interval it
-/// starts with if the request asked for one, undecoded. Decoding it here would
-/// make a malformed interval look like a truncated response to the completion
-/// check, which then waits for more bytes instead of failing.
+/// starts with if the request asked for one, undecoded.
 pub(crate) fn read_data_types_response<'a>(
     reader: &mut TtcReader<'a>,
     asked_db_time_zone: bool,
@@ -478,7 +508,7 @@ mod tests {
             "driver name string with NUL terminator"
         );
 
-        let data_types = build_data_types_payload(true).expect("data types payload");
+        let data_types = build_data_types_payload(true, true).expect("data types payload");
         assert_eq!(data_types[0], TNS_MSG_TYPE_DATA_TYPES);
         // UTF8 charset (873) little-endian for charset and ncharset.
         assert_eq!(&data_types[1..5], &[0x69, 0x03, 0x69, 0x03]);
@@ -501,7 +531,7 @@ mod tests {
     /// inside the prefix.
     #[test]
     fn every_handshake_asks_for_the_database_time_zone() {
-        let data_types = build_data_types_payload(true).expect("data types payload");
+        let data_types = build_data_types_payload(true, true).expect("data types payload");
         // message type, two charsets, encoding flags, then length-prefixed
         // compile-time and runtime capabilities.
         let compile_caps_len = usize::from(data_types[6]);
@@ -530,7 +560,7 @@ mod tests {
         let zone_at = runtime_caps_at + 1 + runtime_caps_len;
         expected.drain(zone_at..zone_at + 11);
         assert_eq!(
-            build_data_types_payload(false).expect("data types payload"),
+            build_data_types_payload(false, true).expect("data types payload"),
             expected
         );
     }

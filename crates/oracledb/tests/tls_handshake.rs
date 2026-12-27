@@ -97,7 +97,7 @@ fn fixture_server_credentials() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<
 /// Build a rustls `ServerConfig` presenting the CA-signed leaf cert + key.
 fn server_config() -> Arc<ServerConfig> {
     let (chain, key_der) = fixture_server_credentials();
-    let config = ServerConfig::builder()
+    let config = server_config_builder()
         .with_no_client_auth()
         .with_single_cert(chain, key_der)
         .expect("server config");
@@ -260,7 +260,7 @@ fn server_config_requiring_v1_client_auth_with(
     });
     (
         Arc::new(
-            ServerConfig::builder()
+            server_config_builder()
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(chain, key_der)
                 .expect("mTLS server config"),
@@ -294,11 +294,11 @@ impl ResolvesServerCert for RecordingServerCertResolver {
 /// the normal fixture certificate.
 fn recording_server_config(sni_tx: std::sync::mpsc::Sender<Option<String>>) -> Arc<ServerConfig> {
     let (chain, key_der) = fixture_server_credentials();
-    let key = CertifiedKey::from_der(chain, key_der, &rustls::crypto::ring::default_provider())
+    let key = CertifiedKey::from_der(chain, key_der, &ring_provider())
         .expect("fixture certificate and key match");
 
     Arc::new(
-        ServerConfig::builder()
+        server_config_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(RecordingServerCertResolver {
                 key: Arc::new(key),
@@ -1030,6 +1030,18 @@ const SYNTHETIC_DN: &str = "CN=oracle-test.invalid,O=Oracle Synthetic Test,C=US"
 /// The synthetic leaf's CN — the name-match branch target (there is no SAN).
 const SYNTHETIC_CN: &str = "oracle-test.invalid";
 
+/// Deprecated since rustls 0.23.48, which has no other way to get it.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn server_config_builder() -> rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier> {
+    ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
+}
+
 /// Read a fixture from `tests/fixtures/tls/synthetic/`.
 fn synthetic_fixture(name: &str) -> Vec<u8> {
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1063,7 +1075,7 @@ fn synthetic_server_identity() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'
 fn synthetic_server_config(require_client_auth: bool) -> Arc<ServerConfig> {
     let (chain, key) = synthetic_server_identity();
 
-    let builder = ServerConfig::builder();
+    let builder = server_config_builder();
     let config = if require_client_auth {
         let mut roots = RootCertStore::empty();
         for ca in pem_certs(&mut std::io::BufReader::new(
@@ -1073,9 +1085,10 @@ fn synthetic_server_config(require_client_auth: bool) -> Arc<ServerConfig> {
                 .add(ca)
                 .expect("add synthetic CA to client-auth roots");
         }
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .expect("build synthetic client-cert verifier");
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring_provider()))
+                .build()
+                .expect("build synthetic client-cert verifier");
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain, key)
@@ -1669,10 +1682,11 @@ fn assert_wallet_form_handshakes(source: &str, filename: &str, password: Option<
         roots
             .add(chain[1].clone())
             .expect("add ExampleDB fixture CA");
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .expect("build ExampleDB client verifier");
-        let config = ServerConfig::builder()
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring_provider()))
+                .build()
+                .expect("build ExampleDB client verifier");
+        let config = server_config_builder()
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain, key)
             .expect("configure ExampleDB mTLS server");
@@ -1762,20 +1776,18 @@ fn wallet_standalone_p12_explicit_path() {
     );
 }
 
+/// Secret mounts present every file as a symlink.
 #[cfg(unix)]
 #[test]
-fn wallet_standalone_p12_refuses_symlink() {
+fn wallet_standalone_p12_follows_a_symlink() {
     let dir = tempfile::tempdir().expect("create isolated wallet directory");
     let path = dir.path().join("standalone.p12");
     let target = dir.path().join("identity");
     std::fs::write(&target, synthetic_fixture("ewallet.p12")).expect("write synthetic wallet");
     std::os::unix::fs::symlink(target, &path).expect("link wallet");
-    let err = tls::resolve_wallet(&path, Some(SYNTHETIC_WALLET_PASSWORD))
-        .expect_err("explicit path must use the regular-file reader");
-    assert!(matches!(
-        err,
-        Error::Wallet(WalletError::NotRegularFile { .. })
-    ));
+    let resolution =
+        tls::resolve_wallet(&path, Some(SYNTHETIC_WALLET_PASSWORD)).expect("follow the link");
+    assert_eq!(resolution.chosen, tls::WalletFile::P12);
 }
 
 #[test]
@@ -2006,10 +2018,10 @@ fn self_signed_recording_config(
 ) -> Arc<ServerConfig> {
     let chain = pem_certs(&mut std::io::BufReader::new(&fixture("server.crt")[..]));
     let key = PrivateKeyDer::from_pem_slice(&fixture("server.key")).expect("a private key");
-    let key = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
+    let key = CertifiedKey::from_der(chain, key, &ring_provider())
         .expect("server.crt and server.key match");
     Arc::new(
-        ServerConfig::builder()
+        server_config_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(RecordingServerCertResolver {
                 key: Arc::new(key),

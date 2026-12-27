@@ -345,3 +345,37 @@ fn drop_midstream_does_not_hang() {
         // Reaching here means Drop completed cleanly.
     });
 }
+
+/// A statement the server refuses must not cost the session.
+#[test]
+#[ignore = "requires a live Oracle"]
+fn a_stream_that_cannot_start_gives_the_connection_back() {
+    block_on_live(async {
+        let cx = Cx::current().expect("ambient Cx");
+        let mut conn = Connection::connect(&cx, live_options())
+            .await
+            .expect("connect");
+        for (sql, code) in [
+            ("select * from no_such_table_ever", 942),
+            ("select 1 / 0 from dual", 1476),
+        ] {
+            let started = conn.try_into_row_stream(&cx, Query::new(sql)).await;
+            let failure = started.expect_err("the server refuses it");
+            assert_eq!(failure.error().ora_code(), Some(code), "{failure:?}");
+            let (returned, error) = failure.into_parts();
+            assert_eq!(error.ora_code(), Some(code));
+            assert!(!returned.is_dead());
+            conn = returned;
+        }
+        let query = Query::new("select 7 from dual");
+        let mut stream = conn
+            .try_into_row_stream(&cx, query)
+            .await
+            .expect("the session is still usable");
+        let row = poll_fn(|task_cx| Pin::new(&mut stream).poll_next(task_cx)).await;
+        let row = row.expect("one row").expect("no error");
+        assert_eq!(row[0].as_ref().and_then(QueryValue::as_i64), Some(7));
+        let conn = stream.into_connection().await.expect("connection");
+        conn.close(&cx).await.expect("close");
+    });
+}

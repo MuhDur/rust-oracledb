@@ -30,12 +30,14 @@ pub(crate) fn spawn_async_executemany_task(
     autocommit: bool,
     row_offset: usize,
     exec_options: ExecuteOptions,
+    prior_cursor_id: u32,
 ) -> BlockingTask<AsyncExecuteOutcome> {
     spawn_async_connection_task(
         "oracledb-pyshim-async-executemany",
         connection,
         move |cx, connection| {
             Box::pin(async move {
+                release_cursors(&state, connection, prior_cursor_id);
                 apply_pending_current_schema_from_state_async(cx, &state, connection, call_timeout)
                     .await?;
                 materialize_typed_lob_bind_rows_async(
@@ -134,16 +136,17 @@ pub(crate) fn spawn_async_executemany_task(
                             err
                         }
                     })?;
-                supplement_json_lob_column_metadata_async(
+                let completed = complete_async_execute(
                     cx,
                     connection,
                     &mut result.columns,
+                    autocommit,
                     call_timeout,
                 )
-                .await?;
-                let should_commit = result.columns.is_empty() && autocommit;
-                if should_commit {
-                    connection.commit(cx).await.map_err(TaskError::from)?;
+                .await;
+                if let Err(err) = completed {
+                    connection.release_cursor(result.cursor_id);
+                    return Err(err);
                 }
                 Ok(AsyncExecuteOutcome { result })
             })
@@ -176,7 +179,7 @@ pub(crate) fn spawn_async_execute_task(
         // This lets a cursor re-executing the same SQL reuse its own server
         // cursor, while a *different* cursor running the same SQL concurrently
         // still sees it as in use and gets a fresh one (ORA-01002 avoidance).
-        connection.release_cursor(prior_cursor_id);
+        release_cursors(&state, connection, prior_cursor_id);
         let runtime = build_pyshim_io_runtime()?;
         runtime.block_on(async {
             let cx = Cx::current()
@@ -211,20 +214,38 @@ pub(crate) fn spawn_async_execute_task(
                 )
                 .await
                 .map_err(TaskError::from)?;
-            supplement_json_lob_column_metadata_async(
+            let completed = complete_async_execute(
                 &cx,
                 connection,
                 &mut result.columns,
+                autocommit,
                 call_timeout,
             )
-            .await?;
-            let should_commit = result.columns.is_empty() && autocommit;
-            if should_commit {
-                connection.commit(&cx).await.map_err(TaskError::from)?;
+            .await;
+            if let Err(err) = completed {
+                connection.release_cursor(result.cursor_id);
+                return Err(err);
             }
             Ok(AsyncExecuteOutcome { result })
         })
     })
+}
+
+/// What follows an execute before its result reaches the Python cursor. Until
+/// then nobody else knows the server cursor, so on an error the caller here
+/// releases it.
+async fn complete_async_execute(
+    cx: &Cx,
+    connection: &mut RustConnection,
+    columns: &mut [ColumnMetadata],
+    autocommit: bool,
+    call_timeout: Option<u32>,
+) -> Result<(), TaskError> {
+    supplement_json_lob_column_metadata_async(cx, connection, columns, call_timeout).await?;
+    if columns.is_empty() && autocommit {
+        connection.commit(cx).await.map_err(TaskError::from)?;
+    }
+    Ok(())
 }
 
 // d49: migrate to oracledb (driver async futures)
@@ -609,9 +630,13 @@ impl AsyncThinCursorImpl {
             autocommit,
             start,
             exec_options,
+            self.inner.take_server_cursor(),
         );
         let outcome = match query.await {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                self.inner.cursor_id = outcome.result.cursor_id;
+                outcome
+            }
             Err(_) if self.inner.cancel_requested.swap(false, Ordering::SeqCst) => {
                 return Err(ora_cancel_error());
             }
@@ -732,7 +757,7 @@ impl AsyncThinCursorImpl {
                 .with_cache_statement(self.inner.cache_statement)
                 .with_suspend_on_success(self.inner.suspend_on_success)
         };
-        let prior_cursor_id = self.inner.cursor_id;
+        let prior_cursor_id = self.inner.take_server_cursor();
         let query = spawn_async_execute_task(
             Arc::clone(&self.inner.connection),
             Arc::clone(&self.inner.state),
@@ -747,7 +772,10 @@ impl AsyncThinCursorImpl {
         );
         let is_plsql = statement_is_plsql(&statement);
         let outcome = match query.await {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                self.inner.cursor_id = outcome.result.cursor_id;
+                outcome
+            }
             Err(_) if self.inner.cancel_requested.swap(false, Ordering::SeqCst) => {
                 return Err(ora_cancel_error());
             }

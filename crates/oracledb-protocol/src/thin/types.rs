@@ -47,6 +47,16 @@ pub enum DbTimeZone {
     /// The session has moved to another container and the server did not say
     /// which time zone that one has.
     OtherContainer,
+    /// `Fixed`, for writing to a server before 23ai: it counts a year 0 between
+    /// the years -1 and 1 when it moves a value to its own time zone.
+    #[doc(hidden)]
+    FixedWithYearZero { offset_minutes: i32 },
+    /// For a parse that only looks for the end of the response: values that
+    /// decoding could refuse come back as NULL, and an OUT value that did not
+    /// fit into its buffer is no error. An error about a value would end the
+    /// read in the middle of the response.
+    #[doc(hidden)]
+    NotConverted,
 }
 
 impl DbTimeZone {
@@ -103,9 +113,13 @@ impl DbTimeZone {
                 });
             }
         };
-        let (hours, minutes) = offset.split_once(':')?;
-        let (hours, minutes) = (hours.parse::<u8>().ok()?, minutes.parse::<u8>().ok()?);
-        let offset_minutes = sign * (i32::from(hours) * 60 + i32::from(minutes));
+        let digit = |byte: u8| byte.is_ascii_digit().then(|| i32::from(byte - b'0'));
+        let &[h1, h2, b':', m1, m2] = offset.as_bytes() else {
+            return None;
+        };
+        let hours = digit(h1)? * 10 + digit(h2)?;
+        let minutes = digit(m1)? * 10 + digit(m2)?;
+        let offset_minutes = sign * (hours * 60 + minutes);
         (minutes < 60 && valid_tz_offset_minutes(offset_minutes))
             .then_some(Self::Fixed { offset_minutes })
     }
@@ -113,13 +127,15 @@ impl DbTimeZone {
     /// Offset from UTC in minutes. Fails when it is not a known, fixed offset.
     pub fn offset_minutes(self) -> Result<i32> {
         match self {
-            Self::Fixed { offset_minutes } => Ok(offset_minutes),
+            Self::Fixed { offset_minutes } | Self::FixedWithYearZero { offset_minutes } => {
+                Ok(offset_minutes)
+            }
             Self::NamedRegion(region) => Err(ProtocolError::NamedDbTimeZone {
                 region: region
                     .and_then(|region| region.name().ok())
                     .unwrap_or("unknown"),
             }),
-            Self::NotReported => Err(ProtocolError::UnknownDbTimeZone {
+            Self::NotReported | Self::NotConverted => Err(ProtocolError::UnknownDbTimeZone {
                 reason: "the server did not report the database time zone",
             }),
             Self::OtherContainer => Err(ProtocolError::UnknownDbTimeZone {
@@ -140,6 +156,21 @@ pub struct ClientCapabilities {
     /// Database time zone (`DBTIMEZONE`) from the data-types response, needed
     /// to read and write `TIMESTAMP WITH LOCAL TIME ZONE` values.
     pub db_time_zone: DbTimeZone,
+}
+
+impl ClientCapabilities {
+    /// [`Self::db_time_zone`] for encoding values.
+    #[doc(hidden)]
+    pub fn db_time_zone_for_writing(&self) -> DbTimeZone {
+        match self.db_time_zone {
+            DbTimeZone::Fixed { offset_minutes }
+                if self.ttc_field_version < TNS_CCAP_FIELD_VERSION_23_1 =>
+            {
+                DbTimeZone::FixedWithYearZero { offset_minutes }
+            }
+            db_time_zone => db_time_zone,
+        }
+    }
 }
 
 impl Default for ClientCapabilities {

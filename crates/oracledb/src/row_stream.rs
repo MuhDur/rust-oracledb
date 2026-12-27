@@ -456,6 +456,43 @@ impl std::fmt::Debug for OwnedRowStream {
     }
 }
 
+/// Why [`Connection::try_into_row_stream`] could not start a stream, with the
+/// connection it was given.
+#[derive(thiserror::Error)]
+#[error("{error}")]
+pub struct RowStreamStartError {
+    connection: Box<Connection>,
+    #[source]
+    error: Box<Error>,
+}
+
+impl RowStreamStartError {
+    /// The error that stopped the start.
+    pub fn error(&self) -> &Error {
+        &self.error
+    }
+
+    /// Take the connection back, with the error.
+    pub fn into_parts(self) -> (Connection, Error) {
+        (*self.connection, *self.error)
+    }
+}
+
+impl std::fmt::Debug for RowStreamStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowStreamStartError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Drops the connection.
+impl From<RowStreamStartError> for Error {
+    fn from(err: RowStreamStartError) -> Self {
+        *err.error
+    }
+}
+
 impl Connection {
     /// Consume this connection and start an [`OwnedRowStream`] over `query`,
     /// yielding owned rows one at a time and returning the connection when the
@@ -469,7 +506,42 @@ impl Connection {
     ///
     /// The connection is consumed by value: if constructing the stream fails
     /// (e.g. a parse error), the connection is dropped with the returned error.
+    /// [`try_into_row_stream`](Self::try_into_row_stream) gives it back.
     pub async fn into_row_stream<'q>(self, cx: &Cx, query: Query<'q>) -> Result<OwnedRowStream> {
+        self.try_into_row_stream(cx, query)
+            .await
+            .map_err(Error::from)
+    }
+
+    /// Like [`into_row_stream`](Self::into_row_stream), but if the stream
+    /// cannot be started, the error carries the connection. After an error of
+    /// the statement itself the session is as usable as after a failed
+    /// [`Connection::query`]; [`Connection::is_dead`] tells whether it is lost.
+    pub async fn try_into_row_stream<'q>(
+        mut self,
+        cx: &Cx,
+        query: Query<'q>,
+    ) -> std::result::Result<OwnedRowStream, RowStreamStartError> {
+        match self.start_row_stream(cx, query).await {
+            Ok((arraysize, deadline, result)) => Ok(OwnedRowStream::from_first_page(
+                Some(self),
+                cx.clone(),
+                arraysize,
+                deadline,
+                result,
+            )),
+            Err(error) => Err(RowStreamStartError {
+                connection: Box::new(self),
+                error: Box::new(error),
+            }),
+        }
+    }
+
+    async fn start_row_stream<'q>(
+        &mut self,
+        cx: &Cx,
+        query: Query<'q>,
+    ) -> Result<(u32, QueryDeadline, QueryResult)> {
         let Query {
             sql,
             params,
@@ -481,7 +553,6 @@ impl Connection {
             scrollable: _,
             timeout,
         } = query;
-        let mut connection = self;
         let sql_owned = sql.into_owned();
         let binds = crate::sql_convert::resolve_params(&sql_owned, params)?;
         let bind_rows = if binds.is_empty() {
@@ -491,7 +562,7 @@ impl Connection {
         };
         let deadline = QueryDeadline::new(cx, timeout);
         let mut result = match deadline
-            .run(connection.execute_query_with_bind_rows_and_options_core(
+            .run(self.execute_query_with_bind_rows_and_options_core(
                 cx,
                 &sql_owned,
                 prefetch,
@@ -502,10 +573,10 @@ impl Connection {
         {
             Ok(result) => result?,
             Err(DeadlineExpiry::BeforeStart) => {
-                return connection.reject_before_operation_start(cx, deadline.timeout_ms());
+                return self.reject_before_operation_start(cx, deadline.timeout_ms());
             }
             Err(DeadlineExpiry::InFlight) => {
-                return connection
+                return self
                     .recover_from_call_timeout(cx, deadline.timeout_ms())
                     .await
             }
@@ -521,7 +592,7 @@ impl Connection {
             let cursor_id = result.cursor_id;
             let columns = result.columns.clone();
             let fetched = match deadline
-                .run(connection.define_and_fetch_rows_with_columns(
+                .run(self.define_and_fetch_rows_with_columns(
                     cx,
                     cursor_id,
                     prefetch.max(1),
@@ -530,16 +601,16 @@ impl Connection {
                 ))
                 .await
             {
-                Ok(result) => connection.close_cursor_on_error(cursor_id, result)?,
+                Ok(result) => self.close_cursor_on_error(cursor_id, result)?,
                 Err(DeadlineExpiry::BeforeStart) => {
-                    connection.release_cursor(cursor_id);
-                    return connection.reject_before_operation_start(cx, deadline.timeout_ms());
+                    self.release_cursor(cursor_id);
+                    return self.reject_before_operation_start(cx, deadline.timeout_ms());
                 }
                 Err(DeadlineExpiry::InFlight) => {
-                    let recovered = connection
+                    let recovered = self
                         .recover_from_call_timeout(cx, deadline.timeout_ms())
                         .await;
-                    connection.close_cursor(cursor_id);
+                    self.close_cursor(cursor_id);
                     return recovered;
                 }
             };
@@ -552,13 +623,7 @@ impl Connection {
                 result.cursor_id = cursor_id;
             }
         }
-        Ok(OwnedRowStream::from_first_page(
-            Some(connection),
-            cx.clone(),
-            arraysize.get(),
-            deadline,
-            result,
-        ))
+        Ok((arraysize.get(), deadline, result))
     }
 
     /// Consume this connection and start an [`OwnedRowStream`] over `sql` with

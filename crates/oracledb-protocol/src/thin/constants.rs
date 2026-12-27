@@ -43,6 +43,7 @@ pub const TNS_MSG_TYPE_IMPLICIT_RESULTSET: u8 = 27;
 pub const TNS_MSG_TYPE_END_OF_RESPONSE: u8 = 29;
 pub const TNS_MSG_TYPE_FAST_AUTH: u8 = 34;
 pub const TNS_MSG_TYPE_TOKEN: u8 = 33;
+pub(crate) const TNS_MSG_TYPE_WARNING: u8 = 15;
 
 pub const TNS_FUNC_AUTH_PHASE_ONE: u8 = 118;
 pub const TNS_FUNC_AUTH_PHASE_TWO: u8 = 115;
@@ -303,6 +304,8 @@ pub(crate) const TNS_SERVER_PIGGYBACK_AC_REPLAY_CONTEXT: u8 = 8;
 pub(crate) const TNS_SERVER_PIGGYBACK_EXT_SYNC: u8 = 9;
 pub(crate) const TNS_SERVER_PIGGYBACK_SESS_SIGNATURE: u8 = 10;
 pub(crate) const TNS_CCAP_FIELD_VERSION: usize = 7;
+pub(crate) const TNS_CCAP_TTC4: usize = 40;
+pub(crate) const TNS_CCAP_END_OF_RESPONSE: u8 = 0x20;
 pub(crate) const TNS_CCAP_FIELD_VERSION_12_2: u8 = 8;
 pub(crate) const TNS_CCAP_FIELD_VERSION_12_2_EXT1: u8 = 9;
 /// Reference `TNS_CCAP_FIELD_VERSION_19_1_EXT_1`; python-oracledb emits this

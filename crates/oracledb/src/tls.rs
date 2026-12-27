@@ -360,15 +360,20 @@ fn parse_cert_identity(cert: &CertificateDer<'_>) -> Result<CertificateIdentity,
     })
 }
 
+/// rustls 0.23.48 and later mark this function deprecated, because ring has no
+/// post-quantum key exchange. There is no other way to get the ring provider.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Build a rustls [`ClientConfig`] for a TCPS connection from [`TlsParams`].
 ///
 /// The config uses the Oracle [`OracleServerCertVerifier`] (custom
 /// chain-validation + DN match) and, when the wallet carries a client identity,
 /// sets it for mutual TLS.
 pub(crate) fn build_client_config(params: &TlsParams) -> Result<ClientConfig, Error> {
-    use rustls::crypto::ring::default_provider;
-
-    let provider = Arc::new(default_provider());
+    let provider = Arc::new(ring_provider());
     let key_provider = provider.key_provider;
     let supported_algs = provider.signature_verification_algorithms;
 
@@ -705,9 +710,7 @@ fn resolve_wallet_inner(
     if dir
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("p12"))
-        && !dir
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_dir())
+        && !dir.is_dir()
     {
         let contents = parse_ewallet_p12(&read_wallet_file(dir)?, password)?;
         return Ok((
@@ -1095,8 +1098,7 @@ mod tests {
         .expect("SAN octets");
         let verifier = OracleServerCertVerifier {
             trust_anchor_ders: Vec::new(),
-            supported_algs: rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms,
+            supported_algs: ring_provider().signature_verification_algorithms,
             dn_match: true,
             server_cert_dn: None,
             expected_host: host.to_string(),

@@ -169,6 +169,9 @@ pub(crate) struct ThinConnState {
     stmt_cache_size: u32,
     invalid_connect_string: bool,
     dbop_operation: Option<(String, i64)>,
+    /// Cursors closed while the connection was busy; released with the next
+    /// execute.
+    pub(crate) unreleased_cursors: Vec<u32>,
 }
 
 impl ThinConnState {
@@ -184,6 +187,7 @@ impl ThinConnState {
             stmt_cache_size,
             invalid_connect_string,
             dbop_operation: None,
+            unreleased_cursors: Vec::new(),
         }
     }
 
@@ -206,6 +210,21 @@ impl ThinConnState {
 }
 
 // d49: migrate to oracledb (session state belongs on driver Connection)
+/// Hands back the server cursor a Python cursor held until now, and those of
+/// Python cursors closed while the connection was busy.
+pub(crate) fn release_cursors(
+    state: &Arc<Mutex<ThinConnState>>,
+    connection: &mut RustConnection,
+    prior_cursor_id: u32,
+) {
+    connection.release_cursor(prior_cursor_id);
+    if let Ok(mut state) = state.lock() {
+        for cursor_id in state.unreleased_cursors.drain(..) {
+            connection.release_cursor(cursor_id);
+        }
+    }
+}
+
 pub(crate) fn apply_pending_current_schema_from_state(
     state: &Arc<Mutex<ThinConnState>>,
     connection: &mut RustConnection,

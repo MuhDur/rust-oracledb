@@ -142,8 +142,7 @@ pub fn parse_tpc_txn_switch_response_with_limits(
 ) -> Result<Option<SessionlessTxnState>> {
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut state = None;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_STATUS => {
@@ -164,7 +163,6 @@ pub fn parse_tpc_txn_switch_response_with_limits(
                     state = Some(update);
                 }
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number != 0 {
@@ -173,7 +171,12 @@ pub fn parse_tpc_txn_switch_response_with_limits(
                     )));
                 }
             }
-            _ => break,
+            _ => {
+                return Err(ProtocolError::UnknownMessageType {
+                    message_type,
+                    position: reader.position().saturating_sub(1),
+                })
+            }
         }
     }
     Ok(state)
@@ -420,8 +423,7 @@ pub fn parse_tpc_switch_response_with_limits(
 ) -> Result<TpcSwitchResponse> {
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut response = TpcSwitchResponse::default();
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_STATUS => {
@@ -442,7 +444,6 @@ pub fn parse_tpc_switch_response_with_limits(
                     response.sessionless_state = Some(update);
                 }
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number != 0 {
@@ -458,7 +459,12 @@ pub fn parse_tpc_switch_response_with_limits(
                 // end-of-call status; sample the transaction-in-progress bit.
                 response.txn_in_progress = info.call_status & TNS_EOCS_FLAGS_TXN_IN_PROGRESS != 0;
             }
-            _ => break,
+            _ => {
+                return Err(ProtocolError::UnknownMessageType {
+                    message_type,
+                    position: reader.position().saturating_sub(1),
+                })
+            }
         }
     }
     Ok(response)
@@ -482,8 +488,7 @@ pub fn parse_tpc_change_state_response_with_limits(
 ) -> Result<TpcChangeStateResponse> {
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut response = TpcChangeStateResponse::default();
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_STATUS => {
@@ -499,7 +504,6 @@ pub fn parse_tpc_change_state_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number != 0 {
@@ -515,7 +519,12 @@ pub fn parse_tpc_change_state_response_with_limits(
                 // end-of-call status; sample the transaction-in-progress bit.
                 response.txn_in_progress = info.call_status & TNS_EOCS_FLAGS_TXN_IN_PROGRESS != 0;
             }
-            _ => break,
+            _ => {
+                return Err(ProtocolError::UnknownMessageType {
+                    message_type,
+                    position: reader.position().saturating_sub(1),
+                })
+            }
         }
     }
     Ok(response)

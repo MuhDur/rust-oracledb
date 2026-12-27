@@ -554,3 +554,404 @@ fn failed_parses_retire_returned_cursors_on_the_same_session(
     }
     Ok(())
 }
+
+const NINE_ROWS: &str = "select 1000 + level from dual connect by level <= 9";
+
+fn numbers(result: &QueryResult) -> Vec<i64> {
+    let number = |row: &Vec<Option<QueryValue>>| row[0].as_ref().and_then(QueryValue::as_i64);
+    result.rows.iter().filter_map(number).collect()
+}
+
+fn the_rest(conn: &mut oracledb::Connection, first: &QueryResult) -> Vec<i64> {
+    let mut all = numbers(first);
+    let mut last = first.rows.last().cloned();
+    let mut more_rows = first.more_rows;
+    while more_rows {
+        let page = BlockingConnection::fetch_rows_with_columns(
+            conn,
+            first.cursor_id,
+            3,
+            &first.columns,
+            last.as_deref(),
+        )
+        .expect("next page");
+        all.extend(numbers(&page));
+        last = page.rows.last().cloned().or(last);
+        more_rows = page.more_rows;
+    }
+    all
+}
+
+/// The server gives the number of a closed cursor to the next statement. After
+/// an error on a later page the caller still has the number, and with it used to
+/// read (and take away) the rows of that other statement.
+#[test]
+#[ignore]
+fn a_failed_cursor_never_reads_another_statements_rows() {
+    use oracledb::protocol::thin::{ExecuteOptions, TNS_FETCH_ORIENTATION_CURRENT};
+    // The fifth row fails, which is on the third page.
+    const FAILS: &str = "select level, 1 / (5 - level) from dual connect by level <= 9";
+    let mut conn = BlockingConnection::connect(options()).unwrap();
+    let conn = &mut conn;
+    for release in [true, false] {
+        let first = execute_raw(conn, FAILS, 2).unwrap();
+        let (id, columns) = (first.cursor_id, &first.columns);
+        let mut last = first.rows.last().cloned();
+        let error = loop {
+            let last_row = last.as_deref();
+            match BlockingConnection::fetch_rows_with_columns(conn, id, 2, columns, last_row) {
+                Ok(page) => last = page.rows.last().cloned(),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.ora_code(), Some(1476), "{error}");
+
+        let other = execute_raw(conn, NINE_ROWS, 2).unwrap();
+        assert_ne!(other.cursor_id, id);
+        let position = TNS_FETCH_ORIENTATION_CURRENT;
+        let again = ExecuteOptions::default().with_cursor_id(id);
+        for outcome in [
+            BlockingConnection::fetch_rows(conn, id, 2, None),
+            BlockingConnection::fetch_rows_with_columns(conn, id, 2, columns, None),
+            BlockingConnection::define_and_fetch_rows_with_columns(conn, id, 2, columns, None),
+            BlockingConnection::scroll_cursor(conn, FAILS, id, 2, position, 1),
+            BlockingConnection::execute_raw(conn, FAILS, 2, &[], again, None),
+        ] {
+            assert!(
+                matches!(outcome, Err(oracledb::Error::CursorFailed(failed)) if failed == id),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(the_rest(conn, &other), (1001..=1009).collect::<Vec<_>>());
+        conn.release_cursor(other.cursor_id);
+        if release {
+            conn.release_cursor(id);
+        } else {
+            conn.close_cursor(id);
+        }
+    }
+}
+
+/// A cursor somebody still fetches from stays open when its statement leaves the
+/// cache, is not cached at all, or runs a second time.
+#[test]
+#[ignore]
+fn a_cursor_in_use_is_not_closed_or_shared() {
+    use oracledb::protocol::thin::ExecuteOptions;
+    let all: Vec<i64> = (1001..=1009).collect();
+    let uncached = ExecuteOptions::default().with_cache_statement(false);
+    for cache_size in [0, 2] {
+        let options = options().with_statement_cache_size(cache_size);
+        let conn = &mut BlockingConnection::connect(options).unwrap();
+        let first = execute_raw(conn, NINE_ROWS, 2).unwrap();
+        let second =
+            BlockingConnection::execute_raw(conn, NINE_ROWS, 2, &[], uncached, None).unwrap();
+        let mut open = Vec::new();
+        for index in 0..5 {
+            let sql = format!("select {index} + level from dual connect by level <= 9");
+            open.push(execute_raw(conn, &sql, 2).unwrap());
+        }
+        assert_eq!(the_rest(conn, &first), all, "cache size {cache_size}");
+        assert_eq!(the_rest(conn, &second), all, "cache size {cache_size}");
+        for (index, result) in (0..).zip(&open) {
+            let expected: Vec<i64> = (index + 1..=index + 9).collect();
+            assert_eq!(the_rest(conn, result), expected);
+        }
+    }
+}
+
+/// Every cursor that is handed back gets closed or reused. The server allows 300
+/// open ones unless OPEN_CURSORS was changed.
+#[test]
+#[ignore]
+fn returned_cursors_do_not_pile_up() {
+    use oracledb::protocol::thin::ExecuteOptions;
+    const ROUNDS: usize = 400;
+    let conn = &mut BlockingConnection::connect(options()).unwrap();
+    let uncached = ExecuteOptions::default().with_cache_statement(false);
+    let parse_only = ExecuteOptions::default().with_parse_only(true);
+    for round in 0..ROUNDS {
+        for (sql, options) in [
+            ("select 1 from dual", uncached),
+            ("begin null; end;", uncached),
+            ("select 2 from dual", parse_only),
+        ] {
+            let result = BlockingConnection::execute_raw(conn, sql, 2, &[], options, None)
+                .unwrap_or_else(|err| panic!("{sql}, round {round}: {err}"));
+            conn.release_cursor(result.cursor_id);
+        }
+        let sql = format!("select 1 / (4 - level), {round} from dual connect by level <= 9");
+        let failing = execute_raw(conn, &sql, 2)
+            .unwrap_or_else(|err| panic!("failing page, round {round}: {err}"));
+        let last = failing.rows.last().map(Vec::as_slice);
+        BlockingConnection::fetch_rows(conn, failing.cursor_id, 5, last).unwrap_err();
+        conn.release_cursor(failing.cursor_id);
+
+        // These keep the cursor to themselves.
+        BlockingConnection::execute(conn, "select 3 from dual", ())
+            .unwrap_or_else(|err| panic!("execute, round {round}: {err}"));
+        let described = BlockingConnection::describe_object_type(conn, "SYS", "NO_SUCH");
+        assert!(described.unwrap_err().ora_code().is_none(), "round {round}");
+    }
+
+    #[cfg(feature = "arrow")]
+    for round in 0..ROUNDS {
+        let arrow = oracledb::arrow::ArrowFetchOptions::default();
+        for abandoned in [true, false] {
+            let mut fetch = BlockingConnection::fetch_record_batches(conn, NINE_ROWS, 4, &arrow)
+                .unwrap_or_else(|err| panic!("batches, round {round}: {err}"));
+            let mut rows = 0;
+            while let Some(batch) = BlockingConnection::next_record_batch(conn, &mut fetch).unwrap()
+            {
+                rows += batch.num_rows();
+                if abandoned {
+                    fetch.close(conn);
+                }
+            }
+            assert_eq!(rows, if abandoned { 4 } else { 9 });
+        }
+        // Dropped without a word, before and after the first batch.
+        for fetched in [false, true] {
+            let mut fetch = BlockingConnection::fetch_record_batches(conn, NINE_ROWS, 4, &arrow)
+                .unwrap_or_else(|err| panic!("dropped batches, round {round}: {err}"));
+            if fetched {
+                BlockingConnection::next_record_batch(conn, &mut fetch).unwrap();
+            }
+        }
+    }
+}
+
+/// The cursors of pipeline operations, handed back like any other.
+#[test]
+#[ignore]
+fn pipeline_cursors_do_not_pile_up() {
+    use oracledb::PipelineRequest;
+    let conn = &mut BlockingConnection::connect(options()).unwrap();
+    if !conn.supports_pipelining() {
+        eprintln!("SKIP: pipelining needs 23ai");
+        return;
+    }
+    let operation = |sql: &str| PipelineRequest::execute(sql, Vec::new(), 2);
+    let requests = [operation(NINE_ROWS), operation("begin null; end;")];
+    for round in 0..400 {
+        for result in BlockingConnection::run_pipeline_decoded(conn, &requests, true).unwrap() {
+            let result = result.unwrap_or_else(|err| panic!("round {round}: {err}"));
+            if round == 0 && !result.columns.is_empty() {
+                assert_eq!(the_rest(conn, &result), (1001..=1009).collect::<Vec<_>>());
+            }
+            conn.release_cursor(result.cursor_id);
+        }
+    }
+}
+
+/// After a call timeout the session stays usable, so it must not lose a cursor
+/// each time. The server allows 300 open ones.
+#[test]
+#[ignore]
+fn timed_out_executes_do_not_pile_up() {
+    use oracledb::protocol::thin::{BindValue, ExecuteOptions, ORA_TYPE_NUM_VARCHAR};
+    let conn = &mut BlockingConnection::connect(options()).unwrap();
+    let out = BindValue::Output {
+        ora_type_num: ORA_TYPE_NUM_VARCHAR,
+        csfrm: 1,
+        buffer_size: 10,
+    };
+    let slow_query = "select count(*) from all_objects a, all_objects b, all_objects c \
+                      where a.object_id + b.object_id + c.object_id = -1";
+    let uncached = ExecuteOptions::default().with_cache_statement(false);
+    for round in 0..105 {
+        for (sql, binds, options) in [
+            ("begin loop null; end loop; end;", vec![], uncached),
+            // Sleeping cannot be interrupted: this call ends by itself, and its
+            // response arrives after the timeout.
+            (
+                "begin :1 := 'x'; dbms_session.sleep(0.05); end;",
+                vec![vec![out.clone()]],
+                ExecuteOptions::default(),
+            ),
+            (slow_query, vec![], ExecuteOptions::default()),
+        ] {
+            let result = BlockingConnection::execute_raw(conn, sql, 2, &binds, options, Some(20));
+            assert!(
+                matches!(result, Err(oracledb::Error::CallTimeout(20))),
+                "round {round}: {result:?}"
+            );
+        }
+    }
+    let result = execute_raw(conn, NINE_ROWS, 20).unwrap();
+    assert_eq!(numbers(&result), (1001..=1009).collect::<Vec<_>>());
+}
+
+/// A nested cursor fails and closes with its parent. Its number then belongs to
+/// a new nested cursor, on a later page of another statement.
+#[test]
+#[ignore]
+fn a_nested_cursor_with_a_used_number_is_readable() {
+    const NESTED: &str = "select level n, cursor(select 100 + level from dual \
+                          connect by level <= 3) c from dual connect by level <= 4";
+    const FAILS: &str = "select cursor(select 1 / (3 - level) from dual \
+                         connect by level <= 9) c from dual";
+    fn nested(rows: &[Vec<Option<QueryValue>>]) -> Vec<oracledb::protocol::thin::CursorValue> {
+        let cursor = |value: &QueryValue| match value {
+            QueryValue::Cursor(cursor) => Some((**cursor).clone()),
+            _ => None,
+        };
+        rows.iter().flatten().flatten().filter_map(cursor).collect()
+    }
+    for page in ["fetch", "define", "borrowed", "overlapping"] {
+        let conn = &mut BlockingConnection::connect(options()).unwrap();
+        let first = execute_raw(conn, "select 7 from dual", 2).unwrap();
+        conn.release_cursor(first.cursor_id);
+        let good = execute_raw(conn, NESTED, 1).unwrap();
+        let parent = execute_raw(conn, FAILS, 2).unwrap();
+        let failed = nested(&parent.rows).remove(0);
+        BlockingConnection::fetch_cursor(conn, &failed, 50).unwrap_err();
+        conn.close_cursor(parent.cursor_id);
+        // Carries the close and takes no new number.
+        let first = execute_raw(conn, "select 7 from dual", 2).unwrap();
+        conn.release_cursor(first.cursor_id);
+
+        let last = good.rows.last().map(Vec::as_slice);
+        let (id, columns) = (good.cursor_id, &good.columns);
+        let borrowed = |batch: &oracledb::protocol::thin::BorrowedRowBatch| {
+            let mut rows = Vec::new();
+            batch
+                .for_each_row_ref(|row| {
+                    let owned = row
+                        .iter()
+                        .map(|cell| cell.as_ref().map(|v| v.to_owned_value()));
+                    rows.push(owned.collect::<Vec<_>>());
+                    Ok::<(), oracledb::protocol::ProtocolError>(())
+                })
+                .unwrap();
+            rows
+        };
+        let rows = match page {
+            "fetch" => {
+                BlockingConnection::fetch_rows_with_columns(conn, id, 10, columns, last)
+                    .unwrap()
+                    .rows
+            }
+            "define" => {
+                BlockingConnection::define_and_fetch_rows_with_columns(conn, id, 10, columns, last)
+                    .unwrap()
+                    .rows
+            }
+            _ => {
+                use asupersync::runtime::{reactor, RuntimeBuilder};
+                let runtime = RuntimeBuilder::current_thread()
+                    .with_reactor(reactor::create_reactor().unwrap())
+                    .build()
+                    .unwrap();
+                let result = runtime.block_on(async {
+                    let cx = &asupersync::Cx::current().unwrap();
+                    if page == "borrowed" {
+                        conn.fetch_rows_ref(cx, id, 10, last).await
+                    } else {
+                        conn.fetch_rows_request(cx, id, 10).await?;
+                        conn.fetch_rows_ref_response(cx, id, last).await
+                    }
+                });
+                borrowed(&result.unwrap().batch)
+            }
+        };
+        let cursors = nested(&rows);
+        let numbers_again: Vec<u32> = cursors.iter().map(|cursor| cursor.cursor_id).collect();
+        assert!(
+            numbers_again.contains(&failed.cursor_id),
+            "{page}: the server did not reuse {}: {numbers_again:?}",
+            failed.cursor_id
+        );
+        for cursor in &cursors {
+            let rows = BlockingConnection::fetch_cursor(conn, cursor, 10).unwrap();
+            assert_eq!(numbers(&rows), [101, 102, 103], "{page}");
+        }
+    }
+}
+
+/// A value the driver cannot or does not want to decode used to make the call
+/// wait forever before 23ai. The timeouts bound that.
+#[test]
+#[ignore]
+fn short_row_ids_and_values_that_do_not_fit_end_the_call() {
+    use oracledb::protocol::thin::{BindValue, ExecuteOptions, ORA_TYPE_NUM_VARCHAR};
+    const TIMEOUT: Option<u32> = Some(5000);
+    let conn = &mut BlockingConnection::connect(options()).unwrap();
+    let table = fixture_name("IOT");
+    let statement = |conn: &mut oracledb::Connection, sql: &str| {
+        BlockingConnection::execute(conn, sql, ()).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    };
+    statement(
+        conn,
+        &format!(
+            "CREATE TABLE {table} (k VARCHAR2(40) PRIMARY KEY, v VARCHAR2(40)) \
+             ORGANIZATION INDEX"
+        ),
+    );
+    let keys = ["a", "bc", "a key long enough for a long row ID"];
+    for key in keys {
+        statement(conn, &format!("INSERT INTO {table} VALUES ('{key}', 'v')"));
+    }
+    BlockingConnection::commit(conn).unwrap();
+
+    let run = |conn: &mut oracledb::Connection, sql: &str, binds: Vec<BindValue>| {
+        let options = ExecuteOptions::default();
+        BlockingConnection::execute_raw(conn, sql, 10, &[binds], options, TIMEOUT)
+    };
+    let text = |result: &QueryResult, row, column| {
+        let value = result.cell(row, column).and_then(QueryValue::as_text);
+        value.map(str::to_string)
+    };
+    // The server's own text for the row ID, and the way back with a bind.
+    let sql = format!("SELECT rowid, CAST(rowid AS VARCHAR2(200)), k FROM {table} ORDER BY k");
+    let result =
+        BlockingConnection::execute_raw(conn, &sql, 10, &[], ExecuteOptions::default(), TIMEOUT);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = result.expect("row IDs");
+        assert_eq!(result.rows.len(), keys.len());
+        let mut sorted = keys;
+        sorted.sort_unstable();
+        for (row, key) in sorted.into_iter().enumerate() {
+            let Some(QueryValue::Rowid(row_id)) = result.cell(row, 0) else {
+                panic!("no row ID: {:?}", result.rows[row]);
+            };
+            assert_eq!(Some(row_id.clone()), text(&result, row, 1), "{key}");
+            let by_row_id = format!("SELECT k FROM {table} WHERE rowid = :1");
+            let found = run(conn, &by_row_id, vec![BindValue::Text(row_id.clone())]).unwrap();
+            assert_eq!(text(&found, 0, 0).as_deref(), Some(key));
+        }
+
+        // The update is done although its value does not fit.
+        let update = format!("UPDATE {table} SET v = 'longer' WHERE k = 'a' RETURNING v INTO :1");
+        let small = BindValue::ReturnOutput {
+            ora_type_num: ORA_TYPE_NUM_VARCHAR,
+            csfrm: 1,
+            buffer_size: 3,
+        };
+        assert!(!conn.transaction_in_progress());
+        let error = run(conn, &update, vec![small]).unwrap_err();
+        assert!(
+            error.to_string().contains("truncated DML RETURNING"),
+            "{error}"
+        );
+        assert!(conn.transaction_in_progress());
+        assert!(!conn.is_dead());
+        let value = format!("SELECT v FROM {table} WHERE k = :1");
+        let key = || vec![BindValue::Text("a".into())];
+        assert_eq!(
+            text(&run(conn, &value, key()).unwrap(), 0, 0).as_deref(),
+            Some("longer")
+        );
+        BlockingConnection::rollback(conn).unwrap();
+        assert!(!conn.transaction_in_progress());
+        assert_eq!(
+            text(&run(conn, &value, key()).unwrap(), 0, 0).as_deref(),
+            Some("v")
+        );
+    }));
+    let conn = &mut BlockingConnection::connect(options()).unwrap();
+    statement(conn, &format!("DROP TABLE {table} PURGE"));
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}

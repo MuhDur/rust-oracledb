@@ -971,6 +971,17 @@ impl ThinCursorImpl {
         self.is_query = false;
     }
 
+    /// Gives up the result set of the previous execute and returns its server
+    /// cursor for [`release_cursors`]. The number must not stay here: once
+    /// released, it can become another statement's.
+    pub(crate) fn take_server_cursor(&mut self) -> u32 {
+        self.rows.clear();
+        self.row_index = 0;
+        self.more_rows = false;
+        self.is_query = false;
+        std::mem::take(&mut self.cursor_id)
+    }
+
     #[pyo3(signature = (in_del=None))]
     pub(crate) fn close(&mut self, in_del: Option<bool>) {
         let _ = in_del;
@@ -978,13 +989,14 @@ impl ThinCursorImpl {
         // cursor `_close` -> `_return_statement`): clear its `in_use` mark so a
         // later execute of the same SQL on another cursor may reuse it. A
         // `try_lock` keeps `__del__` non-blocking; if the connection is busy
-        // the id stays in use (forcing a harmless fresh parse) until it is
-        // evicted or re-released.
+        // the next execute releases the id.
         if self.cursor_id != 0 {
             if let Ok(mut guard) = self.connection.try_lock() {
                 if let Some(connection) = guard.as_mut() {
                     connection.release_cursor(self.cursor_id);
                 }
+            } else if let Ok(mut state) = self.state.try_lock() {
+                state.unreleased_cursors.push(self.cursor_id);
             }
         }
         self.statement = None;
@@ -1095,6 +1107,7 @@ impl ThinCursorImpl {
                     ExecuteOptions::default().with_parse_only(true),
                     call_timeout,
                 )
+                .inspect(|result| connection.release_cursor(result.cursor_id))
                 .map_err(TaskError::from)
             }
         }) {
@@ -1345,11 +1358,14 @@ impl ThinCursorImpl {
             .statement
             .as_deref()
             .ok_or_else(|| PyRuntimeError::new_err("no statement prepared"))?;
+        let statement = statement.to_string();
+        let statement = statement.as_str();
         // only DML statements may use the batch errors or array DML row
         // counts flags (reference thin/cursor.pyx:302-305)
         if (batcherrors || arraydmlrowcounts) && !statement_is_dml(statement) {
             return Err(raise_oracledb_driver_error("ERR_EXECUTE_MODE_ONLY_FOR_DML"));
         }
+        let prior_cursor_id = self.take_server_cursor();
         let exec_options = ExecuteOptions::default()
             .with_batcherrors(batcherrors)
             .with_arraydmlrowcounts(arraydmlrowcounts)
@@ -1385,6 +1401,7 @@ impl ThinCursorImpl {
                 let connection = guard
                     .as_mut()
                     .ok_or_else(|| TaskError::from("connection is closed"))?;
+                release_cursors(&state, connection, prior_cursor_id);
                 apply_pending_current_schema_from_state(&state, connection, call_timeout)
                     .map_err(|err| TaskError::from(err.to_string()))?;
                 materialize_typed_lob_bind_rows(
@@ -1481,6 +1498,7 @@ impl ThinCursorImpl {
                 return Err(self.raise_execute_task_error(&err, is_plsql_statement));
             }
         };
+        self.cursor_id = result.cursor_id;
         self.batch_errors_state = batcherrors.then(|| std::mem::take(&mut result.batch_errors));
         if arraydmlrowcounts {
             self.dml_row_counts = Some(result.array_dml_row_counts.take().unwrap_or_default());
@@ -1585,7 +1603,9 @@ impl ThinCursorImpl {
         let statement = self
             .statement
             .as_deref()
-            .ok_or_else(|| PyRuntimeError::new_err("no statement prepared"))?;
+            .ok_or_else(|| PyRuntimeError::new_err("no statement prepared"))?
+            .to_string();
+        let statement = statement.as_str();
         let call_timeout = {
             let value = self.state.lock().map_err(runtime_error)?.call_timeout;
             (value > 0).then_some(value)
@@ -1608,7 +1628,7 @@ impl ThinCursorImpl {
                 .with_cache_statement(self.cache_statement)
                 .with_suspend_on_success(self.suspend_on_success)
         };
-        let prior_cursor_id = self.cursor_id;
+        let prior_cursor_id = self.take_server_cursor();
         let mut result = match cursor.py().detach({
             let connection = Arc::clone(&self.connection);
             let state = Arc::clone(&self.state);
@@ -1626,7 +1646,7 @@ impl ThinCursorImpl {
                 // Return this cursor's previously held server cursor before the
                 // statement-cache lookup, so a same-SQL re-execute reuses it
                 // (reference `_prepare` -> `_return_statement` -> `_get_statement`).
-                connection.release_cursor(prior_cursor_id);
+                release_cursors(&state, connection, prior_cursor_id);
                 apply_pending_current_schema_from_state(&state, connection, call_timeout)
                     .map_err(|err| TaskError::from(err.to_string()))?;
                 materialize_typed_lob_bind_values(
@@ -1660,6 +1680,7 @@ impl ThinCursorImpl {
             }
             Err(err) => return Err(self.raise_execute_task_error(&err, is_plsql)),
         };
+        self.cursor_id = result.cursor_id;
         if self.cancel_requested.swap(false, Ordering::SeqCst) {
             self.drain_cancel_response()?;
             return Err(ora_cancel_error());

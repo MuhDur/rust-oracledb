@@ -53,8 +53,9 @@ pub enum WalletError {
     /// The wallet directory did not contain the expected file.
     #[error("wallet file is missing")]
     FileMissing(String),
-    /// The opened wallet path was a symlink, directory, device, FIFO, or other
-    /// non-regular filesystem object. Rejected before reading any bytes.
+    /// The opened wallet path was a directory, device, FIFO, or other
+    /// non-regular filesystem object, or a symlink to one. Rejected before
+    /// reading any bytes.
     #[error("wallet file is not a regular file: {path}")]
     NotRegularFile { path: String },
     /// An I/O error occurred reading the wallet.
@@ -563,30 +564,26 @@ pub fn read_ewallet_p12(
 ///
 /// The stream is cut off at one byte above [`MAX_WALLET_FILE_BYTES`], so this
 /// remains bounded even if file metadata races, is unavailable, or lies.
+///
+/// Symlinks are followed: Kubernetes and Docker mount every file of a secret as
+/// one. The file kind is checked on the opened handle, and opening a FIFO does
+/// not block.
 pub fn read_wallet_file(path: &Path) -> Result<Vec<u8>, WalletError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
     }
-    let file = options.open(path).map_err(|source| {
-        #[cfg(unix)]
-        if source.raw_os_error() == Some(libc::ELOOP) {
-            return WalletError::NotRegularFile {
-                path: path.display().to_string(),
-            };
-        }
-        WalletError::Io {
-            path: path.display().to_string(),
-            source,
-        }
+    let file = options.open(path).map_err(|source| WalletError::Io {
+        path: path.display().to_string(),
+        source,
     })?;
     let metadata = file.metadata().map_err(|source| WalletError::Io {
         path: path.display().to_string(),
@@ -596,15 +593,6 @@ pub fn read_wallet_file(path: &Path) -> Result<Vec<u8>, WalletError> {
         return Err(WalletError::NotRegularFile {
             path: path.display().to_string(),
         });
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(WalletError::NotRegularFile {
-                path: path.display().to_string(),
-            });
-        }
     }
     match read_wallet_reader(file, MAX_WALLET_FILE_BYTES).map_err(|source| WalletError::Io {
         path: path.display().to_string(),
@@ -617,14 +605,9 @@ pub fn read_wallet_file(path: &Path) -> Result<Vec<u8>, WalletError> {
     }
 }
 
-/// `FILE_FLAG_OPEN_REPARSE_POINT` opens a reparse point itself so the handle
-/// metadata check can reject it without following its target.
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// Lets a directory be opened, so that the handle check can refuse it by kind.
 #[cfg(windows)]
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 /// Read at most `maximum_bytes + 1` bytes, returning `None` when the source is
 /// oversized. Kept separate from filesystem I/O so the boundary is directly
@@ -755,26 +738,41 @@ mod tests {
         );
     }
 
+    /// The layout of a Kubernetes or Docker secret mount: every file is a
+    /// symlink through `..data`, itself a symlink to the current version.
     #[cfg(unix)]
     #[test]
-    fn read_wallet_file_refuses_symlink_to_regular_wallet() {
+    fn read_wallet_file_follows_the_symlinks_of_a_secret_mount() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().expect("temporary wallet directory");
-        let target = dir.path().join("target.pem");
-        let link = dir.path().join(PEM_WALLET_FILE_NAME);
-        std::fs::write(&target, b"regular target").expect("write symlink target");
-        symlink(&target, &link).expect("create wallet symlink");
-        let started = std::time::Instant::now();
+        let version = dir.path().join("..2026_12_22_10_00_00.1");
+        std::fs::create_dir(&version).expect("version directory");
+        symlink("..2026_12_22_10_00_00.1", dir.path().join("..data")).expect("..data");
+        let link = |name: &str| {
+            let path = dir.path().join(name);
+            symlink(Path::new("..data").join(name), &path).expect("secret file link");
+            path
+        };
+        std::fs::write(version.join(PEM_WALLET_FILE_NAME), b"wallet").expect("secret file");
+        let read = read_wallet_file(&link(PEM_WALLET_FILE_NAME)).expect("follow the links");
+        assert_eq!(read, b"wallet");
+
+        // The kind of the target still counts.
+        std::fs::create_dir(version.join(P12_WALLET_FILE_NAME)).expect("directory target");
         assert!(matches!(
-            read_wallet_file(&link),
+            read_wallet_file(&link(P12_WALLET_FILE_NAME)),
             Err(WalletError::NotRegularFile { .. })
         ));
-        println!(
-            "{{\"case_id\":\"read_wallet_file_refuses_symlink_to_regular_wallet\",\"wallet_file\":\"{}\",\"file_kind\":\"symlink\",\"expected\":\"refused\",\"actual\":\"NotRegularFile\",\"elapsed_ms\":{}}}",
-            PEM_WALLET_FILE_NAME,
-            started.elapsed().as_millis()
-        );
+        let status = std::process::Command::new("mkfifo")
+            .arg(version.join(SSO_WALLET_FILE_NAME))
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        assert!(matches!(
+            read_wallet_file(&link(SSO_WALLET_FILE_NAME)),
+            Err(WalletError::NotRegularFile { .. })
+        ));
     }
 
     #[cfg(unix)]

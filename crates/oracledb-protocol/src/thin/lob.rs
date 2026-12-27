@@ -296,8 +296,7 @@ pub fn parse_lob_free_temp_response_with_limits(
 ) -> Result<()> {
     limits.check_frame_bytes(returned_parameter_len)?;
     let mut reader = TtcReader::with_limits(payload, limits)?;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_STATUS => {
@@ -307,7 +306,6 @@ pub fn parse_lob_free_temp_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number != 0 {
@@ -327,8 +325,6 @@ pub fn parse_lob_free_temp_response_with_limits(
 }
 
 /// Scan a plain function response (ping/commit/rollback) for a server error.
-/// Unknown message types end the scan without error so payload shapes that
-/// were previously tolerated (responses used to go unparsed) keep working.
 /// Returns whether a server-side transaction is in progress, sampled from the
 /// final end-of-call status bit (reference protocol.pyx `_process_call_status`).
 pub fn parse_plain_function_response(
@@ -345,8 +341,7 @@ pub fn parse_plain_function_response_with_limits(
 ) -> Result<bool> {
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut txn_in_progress = false;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_STATUS => {
@@ -357,7 +352,10 @@ pub fn parse_plain_function_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
+            // In front of the response to a commit in a pipeline.
+            TNS_MSG_TYPE_TOKEN => {
+                let _token = reader.read_ub8()?;
+            }
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 // The end-of-call ERROR (number 0 on success) carries the
@@ -367,7 +365,12 @@ pub fn parse_plain_function_response_with_limits(
                     return Err(ProtocolError::ServerError(info.message));
                 }
             }
-            _ => break,
+            _ => {
+                return Err(ProtocolError::UnknownMessageType {
+                    message_type,
+                    position: reader.position().saturating_sub(1),
+                })
+            }
         }
     }
     Ok(txn_in_progress)
@@ -386,8 +389,7 @@ pub(crate) fn parse_lob_op_response_with_limits(
         locator: locator.to_vec(),
         ..LobReadResult::default()
     };
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_LOB_DATA => {
@@ -414,7 +416,6 @@ pub(crate) fn parse_lob_op_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number != 0 {

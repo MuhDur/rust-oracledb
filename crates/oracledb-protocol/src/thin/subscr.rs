@@ -223,8 +223,7 @@ pub fn parse_subscribe_response_with_limits(
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut result = SubscribeResult::default();
     let field_version = capabilities.ttc_field_version;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_PARAMETER => {
@@ -237,7 +236,6 @@ pub fn parse_subscribe_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, field_version)?;
                 if info.number != 0 {
@@ -412,10 +410,8 @@ pub fn try_parse_oac_record_with_limits(
     let mut reader = TtcReader::with_limits(bytes, limits)?;
     match parse_oac_record_with_limits(&mut reader, namespace, public_qos, db_name, limits) {
         Ok(record) => Ok(Some((record, reader.position()))),
-        // The server only emits well-formed records; a decode failure while the
-        // stream is still being chained means the buffer is short, so signal
-        // "need more bytes" rather than treating it as corruption.
-        Err(_) => Ok(None),
+        Err(error) if error.is_incomplete_response() => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

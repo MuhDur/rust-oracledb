@@ -51,6 +51,9 @@ pub(crate) fn runtime_error(err: impl std::fmt::Display) -> PyErr {
         return Python::attach(|py| database_error(py, &message))
             .unwrap_or_else(|_| PyRuntimeError::new_err(message));
     }
+    if message.starts_with("cursor ") && message.contains(" cannot be used after a server error") {
+        return raise_oracledb_driver_error("ERR_CURSOR_NOT_OPEN");
+    }
     match message.as_str() {
         "connection is closed" => return raise_oracledb_driver_error("ERR_NOT_CONNECTED"),
         "TTC decode failed: truncated DML RETURNING value" => return raise_column_truncated(),

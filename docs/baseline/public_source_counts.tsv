@@ -1,4 +1,4 @@
 crate	items
-oracledb	929
+oracledb	939
 oracledb-derive	1
-oracledb-protocol	1039
+oracledb-protocol	1053

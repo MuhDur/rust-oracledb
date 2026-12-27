@@ -120,11 +120,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::process;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use asupersync::net::TcpStream;
 use asupersync::runtime::{reactor, Runtime, RuntimeBuilder};
 use asupersync::sync::Mutex as AsyncMutex;
@@ -136,7 +136,7 @@ use oracledb_protocol::thin::aq::{
     AqMsgProps, AqQueueDesc,
 };
 use oracledb_protocol::thin::{
-    adjust_refetch_metadata, build_auth_phase_one_payload,
+    adjust_refetch_metadata, auth_response_is_complete, build_auth_phase_one_payload,
     build_auth_phase_two_payload_with_proxy_with_seq,
     build_auth_phase_two_token_payload_with_pop_and_proxy, build_begin_pipeline_piggyback,
     build_change_password_payload_with_seq, build_connect_packet_payload, build_data_types_payload,
@@ -147,8 +147,9 @@ use oracledb_protocol::thin::{
     build_lob_create_temp_payload_with_seq, build_lob_free_temp_payload_with_seq,
     build_lob_read_payload_with_seq, build_lob_trim_payload_with_seq,
     build_lob_write_payload_with_seq, build_protocol_negotiation_payload,
-    classic_connect_response_is_complete, connect_data_fits_inline,
-    data_types_response_without_time_zone_is_complete, parse_accept_payload,
+    classic_connect_response_is_complete, clear_end_of_response_capability,
+    connect_data_fits_inline, data_types_response_without_time_zone_is_complete,
+    fast_auth_response_is_complete, parse_accept_payload, parse_auth_response_for_version,
     parse_auth_response_with_limits, parse_data_types_response_without_time_zone,
     parse_define_fetch_response_borrowed_with_limits,
     parse_define_fetch_response_with_context_and_limits,
@@ -390,7 +391,7 @@ pub use cursor_logic::{
 
 pub use request::{Batch, BatchRows, Execute, Query, Registration, Scroll};
 use request::{DeadlineExpiry, QueryDeadline};
-pub use row_stream::OwnedRowStream;
+pub use row_stream::{OwnedRowStream, RowStreamStartError};
 pub use rows::{
     BatchError, BatchOutcome, BlockingRows, ExecuteOutcome, OutBinds, RegistrationOutcome,
     ReturningRows, Row, Rows,
@@ -478,9 +479,9 @@ use recovery::{
     observe_cancellation_between_round_trips, post_sync_protocol_error_disposition,
     protocol_error_is_session_dead, protocol_error_kind, protocol_error_offset,
     protocol_error_ora_code, run_recovery_without_current_cx,
-    server_version_number_uses_extended_layout, CancelDisposition, PostSyncProtocolDisposition,
-    RecoveryWireAction, SessionRecovery, SessionRecoveryPhase, CONNECTION_LOST_ORA_CODES,
-    SESSION_DEAD_ORA_CODES, TRANSIENT_ORA_CODES,
+    server_version_number_uses_extended_layout, CancelDisposition, DrainedResponses,
+    PostSyncProtocolDisposition, RecoveryWireAction, SessionRecovery, SessionRecoveryPhase,
+    CONNECTION_LOST_ORA_CODES, SESSION_DEAD_ORA_CODES, TRANSIENT_ORA_CODES,
 };
 
 use transport::{Connector, WireTransport};
@@ -522,6 +523,11 @@ struct ConnectionCore<T: WireTransport> {
     /// trailing-error boundary the way the connected server frames it (bead
     /// rust-oracledb-99xu); `false` (23ai framing) until the session negotiates.
     classic_framing: bool,
+    /// The server's version decides what its error messages contain.
+    ttc_field_version: u8,
+    /// Whether part of an execute's response has been read. If the call is then
+    /// interrupted, the drain only gets the rest of it.
+    response_started: Arc<AtomicBool>,
 }
 
 impl<T: WireTransport> ConnectionCore<T> {
@@ -533,6 +539,8 @@ impl<T: WireTransport> ConnectionCore<T> {
             protocol_limits: ProtocolLimits::DEFAULT,
             inactivity_timeout: None,
             classic_framing: false,
+            ttc_field_version: ClientCapabilities::default().ttc_field_version,
+            response_started: Arc::default(),
         }
     }
 
@@ -645,28 +653,15 @@ impl<T: WireTransport> ConnectionCore<T> {
         self.note_post_sync_result(map_inactivity_timeout(result))
     }
 
-    /// Reads one classic (pre-END_OF_RESPONSE) connect-phase response. Servers
-    /// that did not negotiate END_OF_RESPONSE framing never set the
-    /// end-of-response DATA flag, so the flag-driven boundary reader would wait
-    /// forever; completion is decided by the payload's terminal message instead
-    /// (`classic_connect_response_is_complete`).
-    async fn read_classic_data_response(&mut self, cx: &Cx) -> Result<Vec<u8>> {
-        let write = Arc::clone(&self.write);
-        let limits = self.protocol_limits;
-        let inactivity = self.inactivity_timeout;
-        let result = {
-            let mut read = InactivityRead::new(self.read_mut()?, inactivity);
-            read_classic_data_response_with_limits(&mut read, cx, &write, limits).await
-        };
-        self.note_post_sync_result(map_inactivity_timeout(result))
-    }
-
     /// The first two round trips of the classic (pre-23ai) connect sequence:
     /// protocol negotiation and data types (reference protocol.pyx
     /// `_connect_phase_two`). Returns the negotiated capabilities.
     ///
     /// The database time zone is only asked for when the server announces that
     /// it can send it. Another server would not expect the extra bytes.
+    ///
+    /// The server does not end these two answers with END_OF_RESPONSE, whatever
+    /// it announces.
     async fn negotiate_classic(
         &mut self,
         cx: &Cx,
@@ -679,24 +674,29 @@ impl<T: WireTransport> ConnectionCore<T> {
         trace_connect_step("send protocol negotiation (classic)");
         self.send_data_packet(cx, &protocol_payload, sdu).await?;
         trace_connect_step("read protocol negotiation");
-        let response = self.read_classic_data_response(cx).await?;
+        let response = self
+            .read_data_response_probed(cx, true, |bytes| {
+                classic_connect_response_is_complete(bytes, limits)
+            })
+            .await?;
         trace_connect_bytes("protocol negotiation response", &response);
         let negotiated = parse_auth_response_with_limits(&response, limits)?;
 
         let ask_db_time_zone = negotiated.announces_db_time_zone;
-        let data_types_payload = build_data_types_payload(ask_db_time_zone)?;
+        let data_types_payload = build_data_types_payload(ask_db_time_zone, !self.classic_framing)?;
         record_connect_phase(connect_phase, ConnectPhase::DataTypes);
         trace_connect_step("send data types (classic)");
         self.send_data_packet(cx, &data_types_payload, sdu).await?;
         trace_connect_step("read data types");
-        let response = if ask_db_time_zone {
-            self.read_classic_data_response(cx).await?
-        } else {
-            self.read_data_response_probed(cx, true, |bytes| {
-                data_types_response_without_time_zone_is_complete(bytes, limits)
+        let response = self
+            .read_data_response_probed(cx, true, |bytes| {
+                if ask_db_time_zone {
+                    classic_connect_response_is_complete(bytes, limits)
+                } else {
+                    data_types_response_without_time_zone_is_complete(bytes, limits)
+                }
             })
-            .await?
-        };
+            .await?;
         trace_connect_bytes("data types response", &response);
         let data_types = if ask_db_time_zone {
             parse_auth_response_with_limits(&response, limits)?
@@ -707,6 +707,24 @@ impl<T: WireTransport> ConnectionCore<T> {
             negotiated.capabilities,
             data_types.db_time_zone,
         ))
+    }
+
+    /// Reads the answer to a fast-auth bundle.
+    async fn read_fast_auth_response(&mut self, cx: &Cx) -> Result<Vec<u8>> {
+        let limits = self.protocol_limits;
+        self.read_data_response_probed(cx, self.classic_framing, |bytes| {
+            fast_auth_response_is_complete(bytes, limits)
+        })
+        .await
+    }
+
+    /// Reads the answer to an authentication message of its own.
+    async fn read_auth_response(&mut self, cx: &Cx, ttc_field_version: u8) -> Result<Vec<u8>> {
+        let limits = self.protocol_limits;
+        self.read_data_response_probed(cx, self.classic_framing, |bytes| {
+            auth_response_is_complete(bytes, ttc_field_version, limits)
+        })
+        .await
     }
 
     /// Authenticates an OCI IAM/OAuth database token over the pre-23ai classic
@@ -738,9 +756,15 @@ impl<T: WireTransport> ConnectionCore<T> {
         trace_connect_step("send AUTH token (classic phase two)");
         self.send_data_packet(cx, &auth_payload, sdu).await?;
         trace_connect_step("read AUTH token response");
-        let response = self.read_classic_data_response(cx).await?;
+        let response = self
+            .read_auth_response(cx, capabilities.ttc_field_version)
+            .await?;
         trace_connect_bytes("AUTH token response", &response);
-        let auth = parse_auth_response_with_limits(&response, protocol_limits)?;
+        let auth = parse_auth_response_for_version(
+            &response,
+            capabilities.ttc_field_version,
+            protocol_limits,
+        )?;
         Ok((auth, capabilities))
     }
 
@@ -847,13 +871,16 @@ impl<T: WireTransport> ConnectionCore<T> {
         probe: impl Fn(&[u8]) -> oracledb_protocol::Result<bool>,
     ) -> Result<Vec<u8>> {
         if !classic {
-            return self.read_data_response_flushing_out_binds(cx, sdu).await;
+            return self
+                .read_data_response_flushing_out_binds(cx, sdu, &probe)
+                .await;
         }
         let write = Arc::clone(&self.write);
         let limits = self.protocol_limits;
         let inactivity = self.inactivity_timeout;
         let result = {
-            let mut read = InactivityRead::new(self.read_mut()?, inactivity);
+            let started = Arc::clone(&self.response_started);
+            let mut read = InactivityRead::new(self.read_mut()?, inactivity).noting(started);
             read_classic_data_response_flushing_out_binds_probed_with_limits(
                 &mut read, cx, &write, sdu, &probe, limits,
             )
@@ -882,16 +909,63 @@ impl<T: WireTransport> ConnectionCore<T> {
         &mut self,
         cx: &Cx,
         sdu: usize,
+        probe: &impl Fn(&[u8]) -> oracledb_protocol::Result<bool>,
     ) -> Result<Vec<u8>> {
         let write = Arc::clone(&self.write);
         let limits = self.protocol_limits;
         let inactivity = self.inactivity_timeout;
         let result = {
-            let mut read = InactivityRead::new(self.read_mut()?, inactivity);
-            read_data_response_flushing_out_binds_with_limits(&mut read, cx, &write, sdu, limits)
-                .await
+            let started = Arc::clone(&self.response_started);
+            let mut read = InactivityRead::new(self.read_mut()?, inactivity).noting(started);
+            read_data_response_flushing_out_binds_with_limits(
+                &mut read, cx, &write, sdu, limits, probe,
+            )
+            .await
         };
         self.note_post_sync_result(map_inactivity_timeout(result))
+    }
+
+    /// Whether the server has sent something that no request asked for. It would
+    /// be taken as the answer to the next one, and each later request would then
+    /// get the answer to the one before it, without an error.
+    ///
+    /// A packet that only ends the response before it is skipped, and so is a
+    /// notice of the server.
+    async fn has_unread_response(&mut self) -> Result<bool> {
+        let limits = self.protocol_limits;
+        let recovery = Arc::clone(&self.recovery);
+        let read = self.read_mut()?;
+        loop {
+            let mut header = [0u8; PACKET_HEADER_LEN];
+            let received = std::future::poll_fn(|context| {
+                let mut buffer = ReadBuf::new(&mut header);
+                std::task::Poll::Ready(
+                    match std::pin::Pin::new(&mut *read).poll_read(context, &mut buffer) {
+                        std::task::Poll::Ready(Ok(())) => buffer.filled().len(),
+                        // A lost connection shows in the request that follows.
+                        std::task::Poll::Ready(Err(_)) | std::task::Poll::Pending => 0,
+                    },
+                )
+            })
+            .await;
+            if received == 0 {
+                return Ok(false);
+            }
+            // Dropped in here, it would leave the rest of the packet unread.
+            let reading = CloseUnlessFinished::new(&recovery);
+            let packet = time::timeout(time::wall_now(), BREAK_DRAIN_RECOVERY_TIMEOUT, async {
+                read.read_exact(&mut header[received..]).await?;
+                read_packet_after_header(read, header, PacketLengthWidth::Large32, limits).await
+            })
+            .await;
+            reading.finish();
+            match packet {
+                Ok(Ok(packet))
+                    if packet.packet_type == TNS_PACKET_TYPE_CONTROL
+                        || is_end_of_response_packet(&packet) => {}
+                _ => return Ok(true),
+            }
+        }
     }
 
     fn note_post_sync_result<U>(&self, result: Result<U>) -> Result<U> {
@@ -904,15 +978,15 @@ impl<T: WireTransport> ConnectionCore<T> {
         result
     }
 
-    fn break_and_drain_wire(&mut self, recovery_timeout: Duration) -> Result<()> {
+    fn break_and_drain_wire(&mut self, recovery_timeout: Duration) -> Result<DrainedResponses> {
         self.run_recovery_drain(RecoveryWireAction::BreakAndDrain, recovery_timeout)
     }
 
-    fn cancel_and_drain_wire(&mut self, recovery_timeout: Duration) -> Result<()> {
+    fn cancel_and_drain_wire(&mut self, recovery_timeout: Duration) -> Result<DrainedResponses> {
         self.run_recovery_drain(RecoveryWireAction::BreakAndDrain, recovery_timeout)
     }
 
-    fn drain_cancel_wire(&mut self, recovery_timeout: Duration) -> Result<()> {
+    fn drain_cancel_wire(&mut self, recovery_timeout: Duration) -> Result<DrainedResponses> {
         self.run_recovery_drain(RecoveryWireAction::DrainCancel, recovery_timeout)
     }
 
@@ -920,11 +994,11 @@ impl<T: WireTransport> ConnectionCore<T> {
         &mut self,
         action: RecoveryWireAction,
         recovery_timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<DrainedResponses> {
         let read = self.take_read()?;
         let write = Arc::clone(&self.write);
         let limits = self.protocol_limits;
-        let classic = self.classic_framing;
+        let classic = self.classic_framing.then_some(self.ttc_field_version);
         let thread = std::thread::Builder::new()
             .name("oracledb-recovery-drain".to_string())
             .spawn(move || {
@@ -1454,6 +1528,12 @@ pub enum Error {
     ConnectRedirectLoop(u8),
     #[error("listener refused connection: {0}")]
     ListenerRefused(String),
+    /// The server reported an error for this cursor earlier, so it cannot be
+    /// fetched from, scrolled or executed again. The driver keeps it open, and
+    /// its number out of use, until the caller hands it back with
+    /// [`Connection::release_cursor`] or [`Connection::close_cursor`].
+    #[error("cursor {0} cannot be used after a server error; run the statement again")]
+    CursorFailed(u32),
     /// Every address in a multi-address connect descriptor (`ADDRESS_LIST` or
     /// several `ADDRESS` entries) failed to establish a transport. The payload
     /// aggregates the per-address failure reasons in the order they were tried.
@@ -1708,7 +1788,7 @@ impl Error {
             | Error::MissingSessionField(_)
             | Error::SessionlessTransaction(_)
             | Error::UnknownTransactionState(_) => ErrorKind::Protocol,
-            Error::NoRows | Error::TooManyRows => ErrorKind::Database,
+            Error::CursorFailed(_) | Error::NoRows | Error::TooManyRows => ErrorKind::Database,
         }
     }
 
@@ -2954,9 +3034,19 @@ pub struct Connection {
     /// owning cursor releases the id it is queued for close instead of being
     /// kept open (reference `return_statement` -> `_add_cursor_to_close`).
     copied_cursors: HashSet<u32>,
+    /// Cursors the server reported an error for while their number was in the
+    /// caller's hands. They stay open until the caller hands the number back:
+    /// the server would give a closed cursor's number to the next statement,
+    /// and the caller would read that statement's rows with it.
+    failed_cursors: HashSet<u32>,
     /// Server cursor ids queued for the close-cursors piggyback (reference
     /// `_cursors_to_close`).
     cursors_to_close: Vec<u32>,
+    /// The execute whose response has not been read yet.
+    executing: Option<Executing>,
+    /// Cursors whose owner was dropped without access to the connection. The
+    /// next execute hands them back.
+    dropped_cursors: DroppedCursors,
     /// State of the active sessionless transaction (reference
     /// `BaseThinConnImpl._sessionless_data`); `None` when no sessionless
     /// transaction is active on this connection.
@@ -3721,7 +3811,7 @@ impl Connection {
                         // One combined fast-auth bundle carrying a phase-two
                         // `AUTH_TOKEN` message; no resend. The payload embeds the
                         // token, so it is never passed to `trace_connect_bytes`.
-                        let auth_payload = build_fast_auth_token_payload_with_pop_and_proxy(
+                        let mut auth_payload = build_fast_auth_token_payload_with_pop_and_proxy(
                             &options.user,
                             token.expose(),
                             &identity.driver_name,
@@ -3731,11 +3821,14 @@ impl Connection {
                             pop,
                             options.proxy_user.as_deref(),
                         )?;
+                        if !accept_info.supports_end_of_response {
+                            clear_end_of_response_capability(&mut auth_payload)?;
+                        }
                         record_connect_phase(&connect_phase, ConnectPhase::AuthPhaseTwo);
                         trace_connect_step("send AUTH token (fast-auth phase two)");
                         core.send_data_packet(cx, &auth_payload, sdu).await?;
                         trace_connect_step("read AUTH token response");
-                        let response = core.read_data_response(cx).await?;
+                        let response = core.read_fast_auth_response(cx).await?;
                         trace_connect_bytes("AUTH token response", &response);
                         let auth = parse_auth_response_with_limits(&response, protocol_limits)?;
                         let capabilities =
@@ -3780,14 +3873,18 @@ impl Connection {
                         Some(core.negotiate_classic(cx, sdu, &connect_phase).await?)
                     };
                     let auth_one = if accept_info.supports_fast_auth {
-                        build_fast_auth_phase_one_payload(
+                        let mut payload = build_fast_auth_phase_one_payload(
                             &options.user,
                             &identity.program,
                             &identity.machine,
                             &identity.osuser,
                             &identity.terminal,
                             client_pid,
-                        )?
+                        )?;
+                        if !accept_info.supports_end_of_response {
+                            clear_end_of_response_capability(&mut payload)?;
+                        }
+                        payload
                     } else {
                         build_auth_phase_one_payload(
                             &options.user,
@@ -3803,14 +3900,24 @@ impl Connection {
                     trace_connect_step("send AUTH phase one");
                     core.send_data_packet(cx, &auth_one, sdu).await?;
                     trace_connect_step("read AUTH phase one");
-                    let auth_one_response = if accept_info.supports_fast_auth {
-                        core.read_data_response(cx).await?
-                    } else {
-                        core.read_classic_data_response(cx).await?
+                    let auth_one_response = match negotiated_capabilities {
+                        None => core.read_fast_auth_response(cx).await?,
+                        Some(capabilities) => {
+                            core.read_auth_response(cx, capabilities.ttc_field_version)
+                                .await?
+                        }
                     };
                     trace_connect_bytes("AUTH phase one response", &auth_one_response);
-                    let auth_one =
-                        parse_auth_response_with_limits(&auth_one_response, protocol_limits)?;
+                    let auth_one = match negotiated_capabilities {
+                        None => {
+                            parse_auth_response_with_limits(&auth_one_response, protocol_limits)?
+                        }
+                        Some(capabilities) => parse_auth_response_for_version(
+                            &auth_one_response,
+                            capabilities.ttc_field_version,
+                            protocol_limits,
+                        )?,
+                    };
                     let capabilities = negotiated_capabilities.unwrap_or_else(|| {
                         session_capabilities(auth_one.capabilities, auth_one.db_time_zone)
                     });
@@ -3839,14 +3946,15 @@ impl Connection {
                     trace_connect_step("send AUTH phase two");
                     core.send_data_packet(cx, &auth_two_payload, sdu).await?;
                     trace_connect_step("read AUTH phase two");
-                    let auth_two_response = if accept_info.supports_fast_auth {
-                        core.read_data_response(cx).await?
-                    } else {
-                        core.read_classic_data_response(cx).await?
-                    };
+                    let auth_two_response = core
+                        .read_auth_response(cx, capabilities.ttc_field_version)
+                        .await?;
                     trace_connect_bytes("AUTH phase two response", &auth_two_response);
-                    let auth_two =
-                        parse_auth_response_with_limits(&auth_two_response, protocol_limits)?;
+                    let auth_two = parse_auth_response_for_version(
+                        &auth_two_response,
+                        capabilities.ttc_field_version,
+                        protocol_limits,
+                    )?;
                     oracledb_protocol::crypto::verify_server_response(
                         &encrypted.combo_key,
                         &auth_two.session_data,
@@ -3854,6 +3962,7 @@ impl Connection {
                     (auth_two, capabilities, encrypted.combo_key)
                 };
 
+                core.ttc_field_version = capabilities.ttc_field_version;
                 record_connect_phase(&connect_phase, ConnectPhase::Session);
                 let session_id = parse_session_u32(&auth_two.session_data, "AUTH_SESSION_ID")?;
                 let serial_num = parse_session_u16(&auth_two.session_data, "AUTH_SERIAL_NUM")?;
@@ -3918,7 +4027,10 @@ impl Connection {
                     in_use_cursors: HashSet::new(),
                     lob_prefetch_cursors: BTreeSet::new(),
                     copied_cursors: HashSet::new(),
+                    failed_cursors: HashSet::new(),
                     cursors_to_close: Vec::new(),
+                    executing: None,
+                    dropped_cursors: DroppedCursors::default(),
                     sessionless_data: None,
                     notification_buffer: Vec::new(),
                     notification_header_consumed: false,
@@ -4034,14 +4146,15 @@ impl Connection {
     /// LOCAL TIME ZONE` values from and to UTC.
     ///
     /// After a direct `ALTER SESSION SET CONTAINER` the driver asks for the new
-    /// container's time zone, with one more round trip. Between two different
-    /// fixed offsets the server refuses the statement (ORA-24964) and the
-    /// session stays where it was. Run from PL/SQL, from a function in a query
-    /// or in a pipeline, the statement can move the session without the driver
-    /// learning the new time zone, even if the server reports an error. This
-    /// then returns
-    /// [`DbTimeZone::OtherContainer`], and such values are refused: open a new
-    /// connection to that container.
+    /// container's time zone, with one more round trip. If that container and
+    /// the one this session logged in to have two different fixed offsets, the
+    /// server refuses the statement (ORA-24964) and the session stays where it
+    /// was. Run from PL/SQL, from a function in a query or in a pipeline, the
+    /// statement can move the session without the driver learning the new time
+    /// zone, even if the server reports an error. This then returns
+    /// [`DbTimeZone::OtherContainer`], and such values are refused until a
+    /// direct `ALTER SESSION SET CONTAINER` succeeds, also one to the container
+    /// the session is already in.
     pub fn db_time_zone(&self) -> DbTimeZone {
         self.capabilities.db_time_zone
     }
@@ -4049,11 +4162,10 @@ impl Connection {
     /// Capabilities for finding the end of a response that contains row data.
     /// The probe runs before the whole response has arrived, so an error about
     /// a value must not come from it: that would leave the rest of the response
-    /// unread and cost the caller the session. `TIMESTAMP WITH LOCAL TIME ZONE`
-    /// values are therefore converted only in the real parse that follows.
+    /// unread. Values are therefore decoded only in the real parse that follows.
     fn framing_capabilities(&self) -> ClientCapabilities {
         ClientCapabilities {
-            db_time_zone: DbTimeZone::UTC,
+            db_time_zone: DbTimeZone::NotConverted,
             ..self.capabilities
         }
     }
@@ -4077,6 +4189,16 @@ impl Connection {
         &mut self,
         result: std::result::Result<T, oracledb_protocol::ProtocolError>,
     ) -> Result<T> {
+        self.note_cursor_parse(0, result)
+    }
+
+    /// [`Self::note_parse`] for a request on `held_cursor`, a cursor whose
+    /// number the caller has (0: none).
+    fn note_cursor_parse<T>(
+        &mut self,
+        held_cursor: u32,
+        result: std::result::Result<T, oracledb_protocol::ProtocolError>,
+    ) -> Result<T> {
         match result {
             Ok(value) => Ok(value),
             Err(err) => {
@@ -4084,7 +4206,7 @@ impl Connection {
                 // when the request carried cursor 0. Its authoritative ERROR
                 // trailer is the only handle available to retire that cursor.
                 if let oracledb_protocol::ProtocolError::ServerErrorInfo(details) = &err {
-                    self.close_cursor(details.cursor_id);
+                    self.retire_cursor(held_cursor, details.cursor_id);
                     self.note_container(details.container_db_id);
                     if details.code == ORA_SET_CONTAINER_FAILED && details.container_db_id.is_none()
                     {
@@ -4139,50 +4261,95 @@ impl Connection {
     /// open, and nobody but the driver knows the cursors to close.
     fn note_execute_response(
         &mut self,
+        held_cursor: u32,
         bind_rows: &[Vec<BindValue>],
         parse: impl Fn(ClientCapabilities) -> oracledb_protocol::Result<QueryResult>,
     ) -> Result<QueryResult> {
         let parsed = self.parse_rows(&parse, |result| result.container_db_id);
-        if parsed.as_ref().is_err_and(is_db_time_zone_error) {
+        if parsed.as_ref().is_err_and(is_value_error) {
+            // This only succeeds when a value was the problem.
             if let Ok(refused) = parse(self.framing_capabilities()) {
-                self.note_container(refused.container_db_id);
-                self.apply_sessionless_state(refused.sessionless_txn_state);
-                if let Some(txn_in_progress) = refused.txn_in_progress {
-                    self.txn_in_progress = txn_in_progress;
-                }
-                self.close_cursor(refused.cursor_id);
-                // Cursors in result rows close with their parent, these do not.
-                // One the caller passed in stays the caller's.
-                let passed_in = |cursor_id| {
-                    bind_rows
-                        .iter()
-                        .flatten()
-                        .any(|value| bound_cursor_id(value) == Some(cursor_id))
-                };
-                let out_values = refused
-                    .out_values
-                    .into_iter()
-                    .filter_map(|(_, value)| value);
-                let implicit = refused.implicit_resultsets.into_iter().flatten();
-                for value in out_values.chain(implicit) {
-                    if let oracledb_protocol::thin::QueryValue::Cursor(cursor) = value {
-                        if !passed_in(cursor.cursor_id) {
-                            self.close_cursor(cursor.cursor_id);
-                        }
-                    }
+                self.discard_result(held_cursor, bind_rows, refused);
+            }
+        }
+        self.note_cursor_parse(held_cursor, parsed)
+    }
+
+    /// Take over what a result the caller does not get says about the session,
+    /// and close its cursors.
+    fn discard_result(
+        &mut self,
+        held_cursor: u32,
+        bind_rows: &[Vec<BindValue>],
+        result: QueryResult,
+    ) {
+        self.note_container(result.container_db_id);
+        self.apply_sessionless_state(result.sessionless_txn_state);
+        if let Some(txn_in_progress) = result.txn_in_progress {
+            self.txn_in_progress = txn_in_progress;
+        }
+        self.retire_cursor(held_cursor, result.cursor_id);
+        // Cursors in result rows close with their parent, these do not. One the
+        // caller passed in stays the caller's.
+        let passed_in = |cursor_id| {
+            bind_rows
+                .iter()
+                .flatten()
+                .any(|value| bound_cursor_id(value) == Some(cursor_id))
+        };
+        let out_values = result.out_values.into_iter().filter_map(|(_, value)| value);
+        let implicit = result.implicit_resultsets.into_iter().flatten();
+        for value in out_values.chain(implicit) {
+            if let oracledb_protocol::thin::QueryValue::Cursor(cursor) = value {
+                if !passed_in(cursor.cursor_id) {
+                    self.close_cursor(cursor.cursor_id);
                 }
             }
         }
-        self.note_parse(parsed)
+    }
+
+    /// Close the cursor of an execute that ran into its timeout or was
+    /// cancelled. The caller never learns its number, and each one left open
+    /// counts towards the server's limit (ORA-01000).
+    fn close_interrupted_execute(&mut self, drained: &DrainedResponses) {
+        let Some(executing) = self.executing.take() else {
+            return;
+        };
+        let held_cursor = executing.held_cursor;
+        let binds = executing.binds.first().map_or(&[][..], Vec::as_slice);
+        // The rest of a response could be misread, and the wrong cursor closed.
+        let partial = self.core.response_started.load(Ordering::Relaxed);
+        for response in drained.iter().skip(usize::from(partial)) {
+            let parsed = parse_query_response_with_binds_options_columns_and_limits(
+                response,
+                self.framing_capabilities(),
+                binds,
+                executing.options,
+                &[],
+                self.protocol_limits,
+            );
+            match parsed {
+                Ok(result) => self.discard_result(held_cursor, &executing.binds, result),
+                Err(oracledb_protocol::ProtocolError::ServerErrorInfo(details)) => {
+                    self.note_container(details.container_db_id);
+                    self.retire_cursor(held_cursor, details.cursor_id);
+                }
+                Err(_) => {}
+            }
+        }
+        self.retire_cursor(held_cursor, executing.options.cursor_id());
     }
 
     /// Ask for the time zone of the container a direct `ALTER SESSION SET
-    /// CONTAINER` has just opened. The server only refuses such a switch between
-    /// two different fixed offsets. It accepts one to or from a named region,
-    /// and its answer does not contain the new time zone.
+    /// CONTAINER` has just opened. The server refuses such a switch only when
+    /// that container and the one the session logged in to have two different
+    /// fixed offsets. It accepts one to or from a named region, and its answer
+    /// does not contain the new time zone. `db_id` is `None` when the session
+    /// already was in that container.
     ///
     /// If the server refuses the query, the time zone stays unknown.
-    async fn ask_db_time_zone(&mut self, cx: &Cx, db_id: u32) -> Result<()> {
+    async fn ask_db_time_zone(&mut self, cx: &Cx, db_id: Option<u32>) -> Result<()> {
+        observe_cancellation_between_round_trips(cx)?;
         let options = ExecuteOptions::default();
         let payload =
             self.build_execute_request("select dbtimezone from sys.dual", 2, &[], options)?;
@@ -4207,17 +4374,20 @@ impl Connection {
             })
             .await?;
         trace_query_bytes("DBTIMEZONE query response", &response);
-        let result =
-            match self.note_execute_response(&[], |capabilities| parse(&response, capabilities)) {
-                Ok(result) => result,
-                Err(err) if err.ora_code().is_some() && !self.is_dead() => return Ok(()),
-                Err(err) => return Err(err),
-            };
+        let result = match self
+            .note_execute_response(0, &[], |capabilities| parse(&response, capabilities))
+        {
+            Ok(result) => result,
+            Err(err) if err.ora_code().is_some() && !self.is_dead() => return Ok(()),
+            Err(err) => return Err(err),
+        };
         self.close_cursor(result.cursor_id);
         if let Some(oracledb_protocol::thin::QueryValue::Text(text)) = result.cell(0, 0) {
             if let Some(db_time_zone) = DbTimeZone::from_dbtimezone(text) {
-                self.home_db_id = Some(db_id);
-                self.home_db_time_zone = db_time_zone;
+                if db_id.is_some() {
+                    self.home_db_id = db_id;
+                    self.home_db_time_zone = db_time_zone;
+                }
                 self.capabilities.db_time_zone = db_time_zone;
             }
         }
@@ -4259,13 +4429,14 @@ impl Connection {
         // change_password is an auth-shaped round trip, so the classic probe is
         // the same terminal-message rule the connect-phase reads use.
         let limits = self.protocol_limits;
+        let ttc_field_version = self.capabilities.ttc_field_version;
         let response = self
             .read_response_cancellable(cx, !self.supports_end_of_response, |bytes| {
-                classic_connect_response_is_complete(bytes, limits)
+                auth_response_is_complete(bytes, ttc_field_version, limits)
             })
             .await?;
         self.note_parse(
-            parse_auth_response_with_limits(&response, self.protocol_limits).map(|_| ()),
+            parse_auth_response_for_version(&response, ttc_field_version, limits).map(|_| ()),
         )?;
         Ok(())
     }
@@ -5167,7 +5338,8 @@ impl Connection {
     /// whose client-side define was established by an earlier fetch and persists
     /// server-side) — see [`Self::establish_cold_define`].
     #[cfg(feature = "arrow")]
-    pub(crate) fn statement_has_cached_cursor(&self, sql: &str) -> bool {
+    pub(crate) fn statement_has_cached_cursor(&mut self, sql: &str) -> bool {
+        self.release_dropped_cursors();
         self.statement_cache
             .iter()
             .any(|entry| entry.sql == sql && entry.cursor_id != 0)
@@ -5449,6 +5621,7 @@ impl Connection {
                     .await
             }
         };
+        self.release_cursor(result.cursor_id);
         Ok(ExecuteOutcome::from_query_result(result))
     }
 
@@ -5501,6 +5674,7 @@ impl Connection {
                     .await
             }
         };
+        self.release_cursor(result.cursor_id);
         Ok(BatchOutcome::from_query_result(result))
     }
 
@@ -5545,6 +5719,7 @@ impl Connection {
                     .await
             }
         };
+        self.release_cursor(result.cursor_id);
         Ok(RegistrationOutcome::from_query_result(result))
     }
 
@@ -5595,7 +5770,11 @@ impl Connection {
             // (impl/thin/messages/base.pyx:1199-1213). The failing adjusted
             // call has already evicted the stale cursor from the statement
             // cache, so the retry re-parses from scratch.
-            Err(err) if refetch_retry_applies(&err) && statement_is_query(sql) => {
+            Err(err)
+                if exec_options.cursor_id() == 0
+                    && refetch_retry_applies(&err)
+                    && statement_is_query(sql) =>
+            {
                 observe_cancellation_between_round_trips(cx)?;
                 // also drop any retained by-SQL fetch metadata used by the
                 // older refetch path so the retry rebuilds it
@@ -5650,9 +5829,13 @@ impl Connection {
             // If a prior cancellable round trip was dropped mid-read, break + drain
             // the stranded call before issuing this execute (Scope cancel-on-drop).
             self.ensure_clean_before_request().await?;
+            self.release_dropped_cursors();
+            // A cursor the caller names itself stays the caller's on an error.
+            let held_cursor = exec_options.cursor_id();
+            self.check_cursor(held_cursor)?;
             let mut exec_options = exec_options
                 .with_max_string_size(self.capabilities.max_string_size)
-                .with_db_time_zone(self.capabilities.db_time_zone);
+                .with_db_time_zone(self.capabilities.db_time_zone_for_writing());
             // a `suspend_on_success` execute folds a post-detach into the pending
             // sessionless piggyback; validate (DPY-3034/3036) before any wire work
             // (reference execute.pyx `_handle_sessionless_suspend`)
@@ -5678,12 +5861,12 @@ impl Connection {
             // (bead rust-oracledb-ilel: ORA-01722 on a NUMBER->TEXT rebind).
             let bind_shape = bind_type_shape(bind_rows);
             if exec_options.cursor_id() == 0 && !exec_options.parse_only() {
-                if use_cache {
-                    if self.statement_is_in_use(sql) {
-                        // cached cursor busy: this execute parses a fresh (copy)
-                        // cursor that must not be returned to the cache
-                        is_copy = true;
-                    } else if let Some(cursor_id) = self.statement_cache_get(sql, &bind_shape) {
+                if self.statement_is_in_use(sql) {
+                    // cached cursor busy: this execute parses a fresh (copy)
+                    // cursor that must not be returned to the cache
+                    is_copy = true;
+                } else if use_cache {
+                    if let Some(cursor_id) = self.statement_cache_get(sql, &bind_shape) {
                         exec_options = exec_options.with_cursor_id(cursor_id);
                     }
                 } else if let Some(cursor_id) = self.statement_cache_take(sql, &bind_shape) {
@@ -5720,6 +5903,8 @@ impl Connection {
                     }
                 };
             trace_query_bytes("EXECUTE query payload", &payload);
+            self.executing = Some(Executing::new(held_cursor, bind_rows, exec_options));
+            self.core.response_started.store(false, Ordering::Relaxed);
             self.core.send_data_packet(cx, &payload, self.sdu).await?;
             let known_columns = if exec_options.cursor_id() != 0 {
                 self.cursor_columns
@@ -5751,11 +5936,13 @@ impl Connection {
                     response_complete(parse(bytes, capabilities))
                 })
                 .await?;
+            self.executing = None;
             trace_query_bytes("EXECUTE query response", &response);
-            match self
-                .note_execute_response(bind_rows, |capabilities| parse(&response, capabilities))
-            {
+            match self.note_execute_response(held_cursor, bind_rows, |capabilities| {
+                parse(&response, capabilities)
+            }) {
                 Ok(result) => {
+                    self.note_new_cursors(held_cursor, &result);
                     if result.cursor_id != 0
                         && !result.rows.is_empty()
                         && columns_have_lob_prefetch_fields(&result.columns)
@@ -5772,16 +5959,6 @@ impl Connection {
                     if let Some(txn_in_progress) = result.txn_in_progress {
                         self.txn_in_progress = txn_in_progress;
                     }
-                    if is_copy {
-                        // a copied cursor is never returned to the statement cache;
-                        // it is closed when its owning cursor releases it (reference
-                        // `_return_to_cache = False` -> `_add_cursor_to_close`).
-                        if result.cursor_id != 0 {
-                            self.copied_cursors.insert(result.cursor_id);
-                        }
-                    } else if use_cache {
-                        self.statement_cache_put(sql, result.cursor_id, bind_shape);
-                    }
                     // Mark the open query cursor as in use so a concurrent execute
                     // of the same SQL on another cursor of this connection does not
                     // reuse it (and reset its server-side fetch position). Released
@@ -5794,6 +5971,15 @@ impl Connection {
                     {
                         self.in_use_cursors.insert(result.cursor_id);
                     }
+                    if use_cache && !is_copy {
+                        self.statement_cache_put(sql, result.cursor_id, bind_shape);
+                    } else if held_cursor == 0 && result.cursor_id != 0 {
+                        // a copied or uncached cursor is never returned to the
+                        // statement cache; it is closed when its owning cursor
+                        // releases it (reference `_return_to_cache = False` ->
+                        // `_add_cursor_to_close`).
+                        self.copied_cursors.insert(result.cursor_id);
+                    }
                     // A cursor passed as an IN REF CURSOR bind may be closed
                     // server-side by the called PL/SQL (e.g. `close a_cursor`); its
                     // cached cursor_id is then invalid. Drop any statement-cache
@@ -5802,12 +5988,10 @@ impl Connection {
                     // closed one (ORA-01001). Test 1315 / 5815.
                     self.invalidate_bound_ref_cursors(bind_rows);
                     self.remember_cursor_columns(&result);
-                    if let Some(db_id) = result.container_db_id {
-                        if self.capabilities.db_time_zone == DbTimeZone::OtherContainer
-                            && statement_sets_container(sql)
-                        {
-                            self.ask_db_time_zone(cx, db_id).await?;
-                        }
+                    if self.capabilities.db_time_zone == DbTimeZone::OtherContainer
+                        && statement_sets_container(sql)
+                    {
+                        self.ask_db_time_zone(cx, result.container_db_id).await?;
                     }
                     obs_record!(_span, db.rows_fetched = result.rows.len() as u64);
                     if exec_options.parse_only() {
@@ -5820,11 +6004,13 @@ impl Connection {
                     // drop the cached cursor so the next execute re-parses
                     // (reference base.pyx:1186-1189 clear_cursor on errors); a
                     // copy leaves the cached original to its live owner
-                    if use_cache && !is_copy {
+                    if held_cursor != 0 {
+                        self.fail_cursor(held_cursor);
+                    } else if use_cache && !is_copy {
                         self.statement_cache_invalidate(sql, exec_options.cursor_id());
                     }
                     self.close_cursor(taken_cursor_id);
-                    if matches!(&err, Error::Protocol(err) if is_db_time_zone_error(err)) {
+                    if matches!(&err, Error::Protocol(err) if is_value_error(err)) {
                         self.invalidate_bound_ref_cursors(bind_rows);
                     }
                     Err(err)
@@ -5859,6 +6045,11 @@ impl Connection {
     /// fetched with the cursor primitives above. `timeout_ms` of `Some(n)` with
     /// `n > 0` bounds the round trip with a BREAK→drain→[`Error::CallTimeout`]
     /// recovery that leaves the session usable; `None`/`Some(0)` runs untimed.
+    ///
+    /// The caller owns [`QueryResult::cursor_id`] and must pass it to
+    /// [`Self::release_cursor`] or [`Self::close_cursor`] when done, also after
+    /// an error. Otherwise the cursor stays open, and the session runs into the
+    /// server's limit for open cursors (ORA-01000).
     pub async fn execute_raw(
         &mut self,
         cx: &Cx,
@@ -5937,14 +6128,23 @@ impl Connection {
             self.core.recovery.mark_break_required();
         }
         if !self.core.recovery.begin_pending_drain()? {
+            self.executing = None;
+            if self.core.has_unread_response().await? {
+                self.core.recovery.mark_dead();
+                self.dead = true;
+                return Err(Error::ConnectionClosed(
+                    "the server sent more than the response to the last request".into(),
+                ));
+            }
             return Ok(());
         }
         match self
             .core
             .cancel_and_drain_wire(BREAK_DRAIN_RECOVERY_TIMEOUT)
         {
-            Ok(()) => {
+            Ok(drained) => {
                 self.core.recovery.finish_drain_ready();
+                self.close_interrupted_execute(&drained);
                 Ok(())
             }
             Err(err) => {
@@ -6031,10 +6231,8 @@ impl Connection {
     }
 
     /// Read one END_OF_RESPONSE-delimited pipeline response with the same
-    /// cancel-on-drop bookkeeping as every ordinary request response. Pipeline
-    /// writes are followed by multiple response boundaries; a stalled boundary
-    /// must therefore arm recovery before the inactivity timeout reaches the
-    /// caller, or the next request could consume a stranded pipeline response.
+    /// bookkeeping as every ordinary request response. A pipeline given up
+    /// here closes the session, see [`Self::run_pipeline`].
     async fn read_pipeline_response_cancellable(&mut self, cx: &Cx) -> Result<DataResponse> {
         let recovery = Arc::clone(&self.core.recovery);
         let mut guard = CancelDrainGuard::arm(recovery)?;
@@ -6113,6 +6311,7 @@ impl Connection {
             // If a prior fetch future was cancelled mid-read, break + drain the
             // stranded call before issuing this fetch (Scope-based cancel-on-drop).
             self.ensure_clean_before_request().await?;
+            self.check_cursor(cursor_id)?;
             let columns = self
                 .cursor_columns
                 .get(&cursor_id)
@@ -6198,8 +6397,9 @@ impl Connection {
             if let Some(start) = decode_start {
                 fetch_profile::add_decode(time::wall_now().duration_since(start));
             }
-            let result = self.note_parse(parsed)?;
+            let result = self.note_cursor_parse(cursor_id, parsed)?;
             obs_record!(_span, db.rows_fetched = result.rows.len() as u64);
+            self.note_new_cursors(cursor_id, &result);
             self.remember_cursor_columns(&result);
             Ok(result)
         })
@@ -6226,6 +6426,7 @@ impl Connection {
     ) -> Result<BorrowedFetchResult> {
         observe_cancellation_between_round_trips(cx)?;
         self.ensure_clean_before_request().await?;
+        self.check_cursor(cursor_id)?;
         let columns = self
             .cursor_columns
             .get(&cursor_id)
@@ -6310,7 +6511,8 @@ impl Connection {
         if let Some(start) = decode_start {
             fetch_profile::add_decode(time::wall_now().duration_since(start));
         }
-        let result = self.note_parse(parsed)?;
+        let result = self.note_cursor_parse(cursor_id, parsed)?;
+        self.note_new_cursors_in_batch(&result.batch);
         // Mirror the owned `fetch_rows` path: if the server re-described the
         // cursor mid-paging (the type-change refetch path emits DESCRIBE_INFO),
         // persist the adjusted column list under this cursor id so subsequent
@@ -6351,6 +6553,7 @@ impl Connection {
         // A request must start from a clean boundary: if a prior cancelled op
         // left a drain pending, break + drain it first.
         self.ensure_clean_before_request().await?;
+        self.check_cursor(cursor_id)?;
         let columns = self
             .cursor_columns
             .get(&cursor_id)
@@ -6477,7 +6680,8 @@ impl Connection {
         if let Some(start) = decode_start {
             fetch_profile::add_decode(time::wall_now().duration_since(start));
         }
-        let result = self.note_parse(parsed)?;
+        let result = self.note_cursor_parse(cursor_id, parsed)?;
+        self.note_new_cursors_in_batch(&result.batch);
         if cursor_id != 0 && !result.batch.columns().is_empty() {
             self.cursor_columns
                 .insert(cursor_id, result.batch.columns().to_vec());
@@ -6685,6 +6889,7 @@ impl Connection {
     ) -> Result<QueryResult> {
         observe_cancellation_between_round_trips(cx)?;
         self.ensure_clean_before_request().await?;
+        self.check_cursor(cursor_id)?;
         let seq_num = next_ttc_sequence(&mut self.ttc_seq_num);
         let payload = build_define_fetch_payload_with_seq(
             cursor_id,
@@ -6721,7 +6926,8 @@ impl Connection {
             },
             |result| result.container_db_id,
         );
-        let result = self.note_parse(parsed)?;
+        let result = self.note_cursor_parse(cursor_id, parsed)?;
+        self.note_new_cursors(cursor_id, &result);
         if columns_have_lob_prefetch_fields(define_columns) {
             self.lob_prefetch_cursors.insert(cursor_id);
             if result.cursor_id != 0 {
@@ -6745,11 +6951,18 @@ impl Connection {
     /// self-describing (its column metadata travels with it as
     /// `CursorValue::columns`), so no manual cursor-id handling is required.
     /// The child result set's column metadata is on the returned
-    /// [`QueryResult::columns`]; fetching is bounded by `max_rows`. Like the
-    /// reference, the nested cursor's id is not independently closed — the
-    /// server owns its lifecycle as part of the parent statement (reference
-    /// `_add_cursor_to_close` skips nested cursors). python-oracledb makes you
-    /// drive the cursor lifecycle by hand; this does it.
+    /// [`QueryResult::columns`]; fetching is bounded by `max_rows`.
+    ///
+    /// This does not close the cursor, also not after its last row:
+    ///
+    /// - A cursor in a result row (`select cursor(...)`) closes with the
+    ///   statement it comes from. There is nothing to do.
+    /// - A cursor from PL/SQL, an OUT value or an implicit result, belongs to
+    ///   the caller. Pass its `cursor_id` to [`Self::close_cursor`] when done.
+    ///   Otherwise it stays open, and the session runs into the server's limit
+    ///   for open cursors (ORA-01000).
+    ///
+    /// After a server error further fetches return [`Error::CursorFailed`].
     pub async fn fetch_cursor(
         &mut self,
         cx: &Cx,
@@ -6852,6 +7065,7 @@ impl Connection {
                 &binds(),
             )
             .await?;
+        self.release_cursor(coll.cursor_id);
         if let Some(row) = coll.rows.first() {
             return Ok(ObjectType {
                 schema,
@@ -6875,6 +7089,7 @@ impl Connection {
                 &binds(),
             )
             .await?;
+        self.release_cursor(res.cursor_id);
         let attributes: Vec<ObjectAttribute> = res
             .rows
             .iter()
@@ -6914,6 +7129,7 @@ impl Connection {
     ) -> Result<QueryResult> {
         observe_cancellation_between_round_trips(cx)?;
         self.ensure_clean_before_request().await?;
+        self.check_cursor(cursor_id)?;
         let exec_options = ExecuteOptions::default()
             .with_max_string_size(self.capabilities.max_string_size)
             .with_cursor_id(cursor_id)
@@ -6976,7 +7192,8 @@ impl Connection {
             },
             |result| result.container_db_id,
         );
-        let result = self.note_parse(parsed)?;
+        let result = self.note_cursor_parse(cursor_id, parsed)?;
+        self.note_new_cursors(cursor_id, &result);
         self.remember_cursor_columns(&result);
         Ok(result)
     }
@@ -7855,7 +8072,7 @@ impl Connection {
                 &prepare.column_metadata,
                 &rows[start..end],
                 row_num,
-                self.capabilities.db_time_zone,
+                self.capabilities.db_time_zone_for_writing(),
             )?;
             row_num += (end - start) as u64;
             self.direct_path_load_stream(cx, prepare.cursor_id, &stream)
@@ -7879,8 +8096,9 @@ impl Connection {
     async fn break_and_drain(&mut self) -> Result<()> {
         self.core.recovery.begin_drain_after_break()?;
         match self.core.break_and_drain_wire(BREAK_DRAIN_RECOVERY_TIMEOUT) {
-            Ok(()) => {
+            Ok(drained) => {
                 self.core.recovery.finish_drain_ready();
+                self.close_interrupted_execute(&drained);
                 Ok(())
             }
             Err(err) => {
@@ -7983,8 +8201,9 @@ impl Connection {
     async fn drain_cancel_response(&mut self) -> Result<()> {
         self.core.recovery.begin_drain_after_break()?;
         match self.core.drain_cancel_wire(BREAK_DRAIN_RECOVERY_TIMEOUT) {
-            Ok(()) => {
+            Ok(drained) => {
                 self.core.recovery.finish_drain_ready();
+                self.close_interrupted_execute(&drained);
                 Ok(())
             }
             Err(err) => {
@@ -8025,8 +8244,9 @@ impl Connection {
             .core
             .cancel_and_drain_wire(BREAK_DRAIN_RECOVERY_TIMEOUT)
         {
-            Ok(()) => {
+            Ok(drained) => {
                 self.core.recovery.finish_drain_ready();
+                self.close_interrupted_execute(&drained);
                 Ok(())
             }
             Err(err) => {
@@ -8129,8 +8349,11 @@ impl Connection {
                 }
             }
             if any_adjusted && result.cursor_id != 0 {
-                observe_cancellation_between_round_trips(cx)?;
                 let cursor_id = result.cursor_id;
+                if let Err(err) = observe_cancellation_between_round_trips(cx) {
+                    self.release_cursor(cursor_id);
+                    return Err(err);
+                }
                 let redefined_result = self
                     .define_and_fetch_rows_with_columns(
                         cx,
@@ -8216,11 +8439,15 @@ impl Connection {
             cursor_id,
             bind_shape,
         );
-        for cursor_id in &to_close {
-            self.lob_prefetch_cursors.remove(cursor_id);
-            self.cursor_columns.remove(cursor_id);
+        for cursor_id in to_close {
+            if self.in_use_cursors.contains(&cursor_id) {
+                // its owner still fetches from it: close it when released
+                // (reference `_adjust_cache`)
+                self.copied_cursors.insert(cursor_id);
+            } else {
+                self.close_cursor(cursor_id);
+            }
         }
-        self.cursors_to_close.extend(to_close);
     }
 
     /// Drops any statement-cache entry whose open cursor was passed as an IN
@@ -8250,6 +8477,11 @@ impl Connection {
     /// cached cursor may be reused by the next execute of the same SQL. The
     /// cursor id stays in the statement cache (the open server cursor is kept
     /// for reuse, mirroring `_return_to_cache`).
+    ///
+    /// Every query cursor from [`Self::execute_raw`] must be handed back once,
+    /// here or with [`Self::close_cursor`], also after an error. Until then the
+    /// driver keeps it open; afterwards the server can give its number to
+    /// another statement.
     pub fn release_cursor(&mut self, cursor_id: u32) {
         if cursor_id == 0 {
             return;
@@ -8258,10 +8490,85 @@ impl Connection {
         // A copied cursor (parsed because the cached statement was busy) is not
         // kept open: queue it for the close-cursors piggyback now that its
         // owning cursor is done with it (reference `_add_cursor_to_close`).
-        if self.copied_cursors.remove(&cursor_id) {
-            self.cursors_to_close.push(cursor_id);
-            self.cursor_columns.remove(&cursor_id);
-            self.lob_prefetch_cursors.remove(&cursor_id);
+        // The same goes for one the server reported an error for.
+        if self.copied_cursors.contains(&cursor_id) || self.failed_cursors.contains(&cursor_id) {
+            self.close_cursor(cursor_id);
+        }
+    }
+
+    /// Refuses a cursor the server has reported an error for.
+    fn check_cursor(&self, cursor_id: u32) -> Result<()> {
+        if self.failed_cursors.contains(&cursor_id) {
+            return Err(Error::CursorFailed(cursor_id));
+        }
+        Ok(())
+    }
+
+    /// Drops the cursor an error names. If it is `held_cursor`, the caller has
+    /// its number and it stays open until handed back.
+    fn retire_cursor(&mut self, held_cursor: u32, cursor_id: u32) {
+        if cursor_id == held_cursor {
+            self.fail_cursor(cursor_id);
+        } else {
+            self.close_cursor(cursor_id);
+        }
+    }
+
+    fn fail_cursor(&mut self, cursor_id: u32) {
+        self.forget_cursor(cursor_id);
+        if cursor_id != 0 && !self.cursors_to_close.contains(&cursor_id) {
+            self.failed_cursors.insert(cursor_id);
+        }
+    }
+
+    /// The server only gives out numbers that are free. One it has given out
+    /// again no longer belongs to a failed cursor: the server closed that one
+    /// itself, for example with its parent.
+    fn note_new_cursors(&mut self, held_cursor: u32, result: &QueryResult) {
+        use oracledb_protocol::thin::QueryValue;
+        if self.failed_cursors.is_empty() {
+            return;
+        }
+        if result.cursor_id != held_cursor {
+            self.failed_cursors.remove(&result.cursor_id);
+        }
+        let cells = result.rows.iter().flatten().flatten();
+        let out_values = result
+            .out_values
+            .iter()
+            .filter_map(|(_, value)| value.as_ref());
+        let implicit = result.implicit_resultsets.iter().flatten();
+        for value in cells.chain(out_values).chain(implicit) {
+            if let QueryValue::Cursor(cursor) = value {
+                self.failed_cursors.remove(&cursor.cursor_id);
+            }
+        }
+    }
+
+    /// [`Self::note_new_cursors`] for a page whose values are not decoded yet.
+    fn note_new_cursors_in_batch(&mut self, batch: &oracledb_protocol::thin::BorrowedRowBatch) {
+        use oracledb_protocol::thin::{QueryValue, QueryValueRef, ORA_TYPE_NUM_CURSOR};
+        let has_cursors = |column: &ColumnMetadata| column.ora_type_num() == ORA_TYPE_NUM_CURSOR;
+        if self.failed_cursors.is_empty() || !batch.columns().iter().any(has_cursors) {
+            return;
+        }
+        // The caller meets a value that cannot be decoded at the same row, so it
+        // gets no cursor after it either.
+        let _ = batch.for_each_row_ref(|row| {
+            for cell in row.iter().flatten() {
+                if let QueryValueRef::Owned(QueryValue::Cursor(cursor)) = cell {
+                    self.failed_cursors.remove(&cursor.cursor_id);
+                }
+            }
+            Ok::<_, Error>(())
+        });
+    }
+
+    /// Hands back the cursors of dropped [`arrow::RecordBatchFetch`] values.
+    fn release_dropped_cursors(&mut self) {
+        let dropped = std::mem::take(&mut *lock_dropped_cursors(&self.dropped_cursors));
+        for cursor_id in dropped {
+            self.release_cursor(cursor_id);
         }
     }
 
@@ -8294,15 +8601,20 @@ impl Connection {
         if cursor_id == 0 {
             return;
         }
+        self.forget_cursor(cursor_id);
+        if !self.cursors_to_close.contains(&cursor_id) {
+            self.cursors_to_close.push(cursor_id);
+        }
+    }
+
+    fn forget_cursor(&mut self, cursor_id: u32) {
         self.statement_cache
             .retain(|entry| entry.cursor_id != cursor_id);
         self.in_use_cursors.remove(&cursor_id);
         self.copied_cursors.remove(&cursor_id);
+        self.failed_cursors.remove(&cursor_id);
         self.cursor_columns.remove(&cursor_id);
         self.lob_prefetch_cursors.remove(&cursor_id);
-        if !self.cursors_to_close.contains(&cursor_id) {
-            self.cursors_to_close.push(cursor_id);
-        }
     }
 
     /// Returns true when the SQL text has a cached open cursor that is
@@ -8525,6 +8837,14 @@ impl Connection {
     ///
     /// The connection does not see what the payloads say. If an operation moves
     /// the session to another container, [`Self::db_time_zone`] does not change.
+    /// Pass every `cursor_id` in the payloads to [`Self::close_cursor`] when
+    /// done with it.
+    ///
+    /// A pipeline has to run to its end. If it is given up earlier, by a read
+    /// timeout, a cancellation or dropping this future, the session is closed:
+    /// a timeout or a cancellation returns [`Error::ConnectionClosed`], and so
+    /// does each later request. The server's sign that an operation failed looks
+    /// like its reply to a break, so nothing tells where the responses end.
     pub async fn run_pipeline(
         &mut self,
         cx: &Cx,
@@ -8548,6 +8868,7 @@ impl Connection {
             return Ok(Vec::new());
         }
         self.ensure_clean_before_request().await?;
+        self.release_dropped_cursors();
         self.protocol_limits
             .check_length_prefixed_elements(requests.len())?;
         let pipeline_mode = if continue_on_error {
@@ -8606,7 +8927,7 @@ impl Connection {
                             ExecuteOptions::default()
                                 .with_token_num(token_num)
                                 .with_max_string_size(self.capabilities.max_string_size)
-                                .with_db_time_zone(self.capabilities.db_time_zone),
+                                .with_db_time_zone(self.capabilities.db_time_zone_for_writing()),
                             self.capabilities.ttc_field_version,
                         )?,
                     );
@@ -8624,6 +8945,34 @@ impl Connection {
         }
         let end_payload = build_end_pipeline_payload_with_seq(next_ttc_sequence(&mut ttc_seq_num));
         self.commit_built_request(ttc_seq_num, false);
+        let open = CloseUnlessFinished::new(&self.core.recovery);
+        let responses = self
+            .exchange_pipeline(cx, op_payloads, &end_payload)
+            .await
+            .map_err(|error| match error {
+                // Both would say that the session can be used on.
+                Error::CallTimeout(_) | Error::Cancelled => Error::ConnectionClosed(format!(
+                    "a pipeline was given up before its end: {error}"
+                )),
+                error => error,
+            })?;
+        if self.core.recovery.phase() != SessionRecoveryPhase::Ready {
+            return Err(Error::ConnectionClosed(
+                "a pipeline was cancelled before its end".into(),
+            ));
+        }
+        open.finish();
+        Ok(responses)
+    }
+
+    /// Sends the messages of a pipeline and reads all its responses.
+    async fn exchange_pipeline(
+        &mut self,
+        cx: &Cx,
+        op_payloads: Vec<(Vec<u8>, u16)>,
+        end_payload: &[u8],
+    ) -> Result<Vec<Vec<u8>>> {
+        let response_count = op_payloads.len() + 1;
         for (payload, first_packet_flags) in op_payloads {
             trace_query_bytes("PIPELINE op payload", &payload);
             self.core
@@ -8636,19 +8985,13 @@ impl Connection {
                 )
                 .await?;
         }
-        trace_query_bytes("PIPELINE end payload", &end_payload);
+        trace_query_bytes("PIPELINE end payload", end_payload);
         self.core
-            .send_data_packet(cx, &end_payload, self.sdu)
+            .send_data_packet(cx, end_payload, self.sdu)
             .await?;
-        let mut responses = Vec::with_capacity(requests.len() + 1);
-        for _ in 0..=requests.len() {
-            let response = match self.read_pipeline_response_cancellable(cx).await {
-                Ok(response) => response,
-                Err(Error::CallTimeout(timeout_ms)) => {
-                    return self.recover_from_call_timeout(cx, timeout_ms).await;
-                }
-                Err(err) => return Err(err),
-            };
+        let mut responses = Vec::with_capacity(response_count);
+        for _ in 0..response_count {
+            let response = self.read_pipeline_response_cancellable(cx).await?;
             trace_query_bytes("PIPELINE response", &response.payload);
             responses.push(response.payload);
         }
@@ -8677,6 +9020,12 @@ impl Connection {
     /// `cursor_id` + `columns` + `more_rows` in the [`QueryResult`] so the
     /// caller can finish the fetch over the ordinary public cursor API, exactly
     /// as the reference `_complete_pipeline_op` does.
+    ///
+    /// Every operation leaves a cursor open, not only the queries. Pass each
+    /// [`QueryResult::cursor_id`] to [`Self::release_cursor`] when done.
+    ///
+    /// A pipeline that is given up before its end closes the session, see
+    /// [`Self::run_pipeline`].
     pub async fn run_pipeline_decoded(
         &mut self,
         cx: &Cx,
@@ -8708,7 +9057,7 @@ impl Connection {
                 }
                 PipelineRequest::Execute { sql, bind_rows, .. } => {
                     let limits = self.protocol_limits;
-                    self.note_execute_response(bind_rows, |capabilities| {
+                    self.note_execute_response(0, bind_rows, |capabilities| {
                         parse_query_response_with_binds_options_columns_and_limits(
                             payload,
                             capabilities,
@@ -8719,9 +9068,15 @@ impl Connection {
                         )
                     })
                     .inspect(|result| {
+                        self.note_new_cursors(0, result);
                         // Track open query cursors so a later op or a follow-up
                         // fetch on this connection does not collide with them.
                         self.remember_cursor_columns(result);
+                        if result.cursor_id != 0 {
+                            // It never enters the statement cache: close it
+                            // when the caller hands it back.
+                            self.copied_cursors.insert(result.cursor_id);
+                        }
                         if result.cursor_id != 0 && statement_is_query(sql) {
                             self.in_use_cursors.insert(result.cursor_id);
                         }
@@ -8814,6 +9169,7 @@ impl Connection {
                     timeout_ms,
                 )
                 .await?;
+            self.release_cursor(result.cursor_id);
             if !result.rows.is_empty() {
                 columns[index] = columns[index].clone().with_is_json(true);
             }
@@ -10216,72 +10572,9 @@ where
     }
 }
 
-/// Accumulates DATA packets for one classic (pre-END_OF_RESPONSE)
-/// connect-phase response until the payload's terminal message is complete.
-/// Used only for the pre-23ai protocol-negotiation / data-types / auth round
-/// trips, where END_OF_RESPONSE framing is not negotiated and completion is
-/// message-driven (reference messages/base.pyx `Message.process`).
-///
-/// MARKER packets run the same reset dance as the post-connect readers: a
-/// pre-23ai server answers a failed classic login (e.g. wrong password) with
-/// a break MARKER *before* the ERROR response, so without the reset exchange
-/// the caller would surface a misleading `UnexpectedPacket(MARKER)` instead
-/// of the real ORA-01017 (reference packet.pyx: markers are handled uniformly
-/// on every read, including the connect-phase auth round trips).
-async fn read_classic_data_response_with_limits<R, W>(
-    read: &mut R,
-    cx: &Cx,
-    write: &Arc<AsyncMutex<W>>,
-    limits: ProtocolLimits,
-) -> Result<Vec<u8>>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + std::fmt::Debug + Unpin,
-{
-    let mut response = Vec::new();
-    let mut pending_packet: Option<IncomingPacket> = None;
-    let mut after_reset = false;
-    loop {
-        let packet = match pending_packet.take() {
-            Some(packet) => packet,
-            None => read_packet_with_limits(read, PacketLengthWidth::Large32, limits).await?,
-        };
-        if packet.packet_type == TNS_PACKET_TYPE_MARKER {
-            pending_packet =
-                reset_after_marker_with_limits(read, cx, write, &packet, limits).await?;
-            after_reset = true;
-            continue;
-        }
-        if packet.packet_type != TNS_PACKET_TYPE_DATA {
-            return Err(Error::UnexpectedPacket(packet.packet_type));
-        }
-        let payload =
-            packet
-                .payload
-                .get(2..)
-                .ok_or(oracledb_protocol::ProtocolError::TtcDecode(
-                    "missing data packet flags",
-                ))?;
-        let combined = response.len().checked_add(payload.len()).ok_or(
-            oracledb_protocol::ProtocolError::ResourceLimit {
-                limit: "response_bytes",
-                observed: usize::MAX,
-                maximum: limits.max_response_bytes,
-            },
-        )?;
-        limits.check_response_bytes(combined)?;
-        response.extend_from_slice(payload);
-        if (after_reset && post_reset_packet_ends_response(payload))
-            || classic_connect_response_is_complete(&response, limits)?
-        {
-            return Ok(response);
-        }
-    }
-}
-
 /// Decide classic response completion without mistaking a structural parse
-/// failure for a terminal TTC message. A short decode needs another packet;
-/// server errors prove the ERROR boundary. Other errors cannot establish an
+/// failure for a terminal TTC message. Bytes that end too early need another
+/// packet; server errors prove the ERROR boundary. Other errors cannot establish an
 /// aligned wire and must escape the reader so the session is quarantined.
 fn response_complete<T>(result: oracledb_protocol::Result<T>) -> oracledb_protocol::Result<bool> {
     use oracledb_protocol::ProtocolError;
@@ -10290,7 +10583,7 @@ fn response_complete<T>(result: oracledb_protocol::Result<T>) -> oracledb_protoc
         | Err(ProtocolError::ServerError(_))
         | Err(ProtocolError::ServerErrorWithRowCount { .. })
         | Err(ProtocolError::ServerErrorInfo(_)) => Ok(true),
-        Err(ProtocolError::TtcDecode(_)) => Ok(false),
+        Err(error) if error.is_incomplete_response() => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -10299,9 +10592,8 @@ fn response_complete<T>(result: oracledb_protocol::Result<T>) -> oracledb_protoc
 /// response, deciding completion with the caller's `probe` over the
 /// accumulated payload (see
 /// [`ConnectionCore::read_data_response_probed`]). MARKER packets run the
-/// same reset dance as [`read_data_response_boundary_seeded`]; after a reset
-/// the terminal-message-byte relaxation ([`post_reset_packet_ends_response`])
-/// also ends the response, exactly like the flag-framed reader.
+/// same reset dance as [`read_data_response_boundary_seeded`], and what came
+/// before them is dropped as there.
 async fn read_classic_data_response_probed_with_limits<R, W, P>(
     read: &mut R,
     cx: &Cx,
@@ -10336,6 +10628,7 @@ where
     W: AsyncWrite + std::fmt::Debug + Unpin,
     P: Fn(&[u8]) -> oracledb_protocol::Result<bool>,
 {
+    let start = response.len();
     let mut pending_packet: Option<IncomingPacket> = None;
     let mut after_reset = false;
     loop {
@@ -10346,6 +10639,7 @@ where
         if packet.packet_type == TNS_PACKET_TYPE_MARKER {
             pending_packet =
                 reset_after_marker_with_limits(read, cx, write, &packet, limits).await?;
+            response.truncate(start);
             after_reset = true;
             continue;
         }
@@ -10367,8 +10661,12 @@ where
             },
         )?;
         limits.check_response_bytes(combined)?;
+        if response.is_empty() && !after_reset && payload == [TNS_MSG_TYPE_END_OF_RESPONSE] {
+            // No response starts like this: it ends the one before.
+            continue;
+        }
         response.extend_from_slice(payload);
-        if (after_reset && post_reset_packet_ends_response(payload)) || probe(response)? {
+        if probe(response)? {
             return Ok(());
         }
     }
@@ -10394,15 +10692,38 @@ where
     P: Fn(&[u8]) -> oracledb_protocol::Result<bool>,
 {
     let mut payload = Vec::new();
-    read_classic_data_response_probed_into(read, cx, write, probe, limits, &mut payload).await?;
-    while matches!(payload.last(), Some(&TNS_MSG_TYPE_FLUSH_OUT_BINDS)) {
+    loop {
+        read_classic_data_response_probed_into(read, cx, write, probe, limits, &mut payload)
+            .await?;
+        if payload.last() != Some(&TNS_MSG_TYPE_FLUSH_OUT_BINDS)
+            || !last_byte_is_a_message(&payload, probe)
+        {
+            return Ok(payload);
+        }
         observe_cancellation_between_round_trips(cx)?;
         payload.pop();
         send_data_packet_shared(cx, write, &[TNS_MSG_TYPE_FLUSH_OUT_BINDS], sdu).await?;
-        read_classic_data_response_probed_into(read, cx, write, probe, limits, &mut payload)
-            .await?;
     }
-    Ok(payload)
+}
+
+/// Whether the last byte of a complete response is a message, such as
+/// FLUSH_OUT_BINDS, or belongs to one. The byte itself does not tell: before
+/// 21c the response to an execute ends with its row count, and 19 rows look like
+/// FLUSH_OUT_BINDS. But only for a message the parser asks for its type.
+fn last_byte_is_a_message<P>(response: &[u8], probe: &P) -> bool
+where
+    P: Fn(&[u8]) -> oracledb_protocol::Result<bool>,
+{
+    const UNKNOWN_MESSAGE_TYPE: u8 = u8::MAX;
+    let Some((_, head)) = response.split_last() else {
+        return false;
+    };
+    let other = [head, &[UNKNOWN_MESSAGE_TYPE]].concat();
+    matches!(
+        probe(&other),
+        Err(oracledb_protocol::ProtocolError::UnknownMessageType { position, .. })
+            if position == head.len()
+    )
 }
 
 /// Upper bound on how long the post-break recovery drain may take before the
@@ -10470,15 +10791,17 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
 {
-    break_and_drain_wire_unbounded_with_limits(read, write, ProtocolLimits::DEFAULT, false).await
+    break_and_drain_wire_unbounded_with_limits(read, write, ProtocolLimits::DEFAULT, None)
+        .await
+        .map(|_| ())
 }
 
 async fn break_and_drain_wire_unbounded_with_limits<R, W>(
     read: &mut R,
     write: &Arc<AsyncMutex<W>>,
     limits: ProtocolLimits,
-    classic: bool,
-) -> Result<()>
+    classic: Option<u8>,
+) -> Result<DrainedResponses>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
@@ -10571,15 +10894,17 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
 {
-    drain_cancel_wire_unbounded_with_limits(read, write, ProtocolLimits::DEFAULT, false).await
+    drain_cancel_wire_unbounded_with_limits(read, write, ProtocolLimits::DEFAULT, None)
+        .await
+        .map(|_| ())
 }
 
 async fn drain_cancel_wire_unbounded_with_limits<R, W>(
     read: &mut R,
     write: &Arc<AsyncMutex<W>>,
     limits: ProtocolLimits,
-    classic: bool,
-) -> Result<()>
+    classic: Option<u8>,
+) -> Result<DrainedResponses>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
@@ -10635,6 +10960,34 @@ impl Drop for CancelDrainGuard {
     }
 }
 
+/// Closes the session if it is dropped before [`Self::finish`]: for a step after
+/// which nothing would tell where the next response begins.
+struct CloseUnlessFinished {
+    recovery: Arc<SessionRecovery>,
+    finished: bool,
+}
+
+impl CloseUnlessFinished {
+    fn new(recovery: &Arc<SessionRecovery>) -> Self {
+        Self {
+            recovery: Arc::clone(recovery),
+            finished: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for CloseUnlessFinished {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.recovery.mark_dead();
+        }
+    }
+}
+
 /// Reads and discards the full server response to a BREAK: any in-flight DATA
 /// response(s) of the cancelled call, then the break-acknowledge MARKER, the
 /// RESET handshake, and the trailing error packet — leaving the reader at a
@@ -10647,29 +11000,41 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
 {
-    drain_break_response_recovery_with_limits(read, write, ProtocolLimits::DEFAULT, false).await
+    drain_break_response_recovery_with_limits(read, write, ProtocolLimits::DEFAULT, None)
+        .await
+        .map(|_| ())
 }
 
 async fn drain_break_response_recovery_with_limits<R, W>(
     read: &mut R,
     write: &Arc<AsyncMutex<W>>,
     limits: ProtocolLimits,
-    classic: bool,
-) -> Result<()>
+    classic: Option<u8>,
+) -> Result<DrainedResponses>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
 {
     // Phase A: discard whole DATA responses until the break-acknowledge MARKER.
-    // The server flushes the cancelled call's in-flight response first; each is
-    // a complete DATA response (its own end-of-response) that we drop on the
-    // floor. The MARKER is what drives the RESET handshake.
+    // The server flushes the cancelled call's in-flight response first. It is of
+    // use only for finding the cursor of a cancelled execute. The MARKER is what
+    // drives the RESET handshake.
+    let mut in_flight = Vec::new();
+    let mut complete = true;
     let initial_marker = loop {
         let packet = read_packet_with_limits(read, PacketLengthWidth::Large32, limits).await?;
         match packet.packet_type {
             TNS_PACKET_TYPE_MARKER => break packet,
             TNS_PACKET_TYPE_DATA => {
                 trace_connect_bytes("BREAK drain: discarded in-flight packet", &packet.payload);
+                let data = packet.payload.get(2..).unwrap_or_default();
+                let length = in_flight.len().saturating_add(data.len());
+                complete = complete && limits.check_response_bytes(length).is_ok();
+                if complete {
+                    in_flight.extend_from_slice(data);
+                } else {
+                    in_flight.clear();
+                }
                 continue;
             }
             other => {
@@ -10697,7 +11062,7 @@ where
     )
     .await?;
     trace_connect_bytes("BREAK drain: trailing error response", &trailing.payload);
-    Ok(())
+    Ok([in_flight, trailing.payload])
 }
 
 #[cfg(test)]
@@ -10711,23 +11076,27 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
 {
-    read_data_response_flushing_out_binds_with_limits(read, cx, write, sdu, ProtocolLimits::DEFAULT)
+    let limits = ProtocolLimits::DEFAULT;
+    read_data_response_flushing_out_binds_with_limits(read, cx, write, sdu, limits, &|_| Ok(true))
         .await
 }
 
-async fn read_data_response_flushing_out_binds_with_limits<R, W>(
+async fn read_data_response_flushing_out_binds_with_limits<R, W, P>(
     read: &mut R,
     cx: &Cx,
     write: &Arc<AsyncMutex<W>>,
     sdu: usize,
     limits: ProtocolLimits,
+    probe: &P,
 ) -> Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
+    P: Fn(&[u8]) -> oracledb_protocol::Result<bool>,
 {
     let mut response =
-        read_data_response_boundary_with_limits(read, cx, write, false, limits).await?;
+        read_data_response_boundary_seeded(read, Some(cx), write, false, None, limits, None, probe)
+            .await?;
     let mut payload = response.payload;
     while response.flush_out_binds {
         observe_cancellation_between_round_trips(cx)?;
@@ -10735,7 +11104,17 @@ where
             payload.pop();
         }
         send_data_packet_shared(cx, write, &[TNS_MSG_TYPE_FLUSH_OUT_BINDS], sdu).await?;
-        response = read_data_response_boundary_with_limits(read, cx, write, false, limits).await?;
+        response = read_data_response_boundary_seeded(
+            read,
+            Some(cx),
+            write,
+            false,
+            None,
+            limits,
+            None,
+            probe,
+        )
+        .await?;
         let combined = payload.len().checked_add(response.payload.len()).ok_or(
             oracledb_protocol::ProtocolError::ResourceLimit {
                 limit: "response_bytes",
@@ -10786,6 +11165,12 @@ fn data_packet_ends_response(flags: u16, payload: &[u8]) -> bool {
     payload == [TNS_MSG_TYPE_END_OF_RESPONSE] || payload == [TNS_MSG_TYPE_FLUSH_OUT_BINDS]
 }
 
+/// Whether the packet holds nothing but the message that ends a response.
+fn is_end_of_response_packet(packet: &IncomingPacket) -> bool {
+    packet.packet_type == TNS_PACKET_TYPE_DATA
+        && matches!(packet.payload[..], [_, _, TNS_MSG_TYPE_END_OF_RESPONSE])
+}
+
 /// Whether a DATA packet read **after a RESET dance** ends the response, based
 /// on its terminal TTC message byte alone.
 ///
@@ -10803,10 +11188,10 @@ fn data_packet_ends_response(flags: u16, payload: &[u8]) -> bool {
 ///
 /// Unlike [`data_packet_ends_response`], this does NOT require the marker byte
 /// to be the packet's sole byte — the FLUSH_OUT_BINDS request arrives as
-/// `07 00 00 13`, the marker as the *last* byte. That is safe here precisely
-/// because it is gated on the post-reset context, which carries no multi-packet
-/// wide-row body (the bead rust-oracledb-n2s false-positive only arises on the
-/// normal request-boundary-framed read path, which never sets `after_reset`).
+/// `07 00 00 13`, the marker as the *last* byte. So it can also be a data byte
+/// at the end of a packet, because a response after a reset can span several:
+/// the errors of an array DML do. The execute path therefore asks the parser too
+/// and reads on if the response is incomplete.
 fn post_reset_packet_ends_response(payload: &[u8]) -> bool {
     matches!(
         payload.last(),
@@ -10848,8 +11233,17 @@ where
     W: AsyncWrite + std::fmt::Debug + Unpin,
 {
     // Normal (23ai / END_OF_RESPONSE-framed) read path: never classic.
-    read_data_response_boundary_seeded(read, Some(cx), write, in_pipeline, None, limits, false)
-        .await
+    read_data_response_boundary_seeded(
+        read,
+        Some(cx),
+        write,
+        in_pipeline,
+        None,
+        limits,
+        None,
+        &|_| Ok(true),
+    )
+    .await
 }
 
 /// Like [`read_data_response_boundary`] but seeds the reassembly loop with an
@@ -10873,7 +11267,7 @@ where
         write,
         seed,
         ProtocolLimits::DEFAULT,
-        false,
+        None,
     )
     .await
 }
@@ -10883,27 +11277,34 @@ async fn read_data_response_boundary_from_recovery_with_limits<R, W>(
     write: &Arc<AsyncMutex<W>>,
     seed: Option<IncomingPacket>,
     limits: ProtocolLimits,
-    classic: bool,
+    classic: Option<u8>,
 ) -> Result<DataResponse>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
 {
-    read_data_response_boundary_seeded(read, None, write, false, seed, limits, classic).await
+    read_data_response_boundary_seeded(read, None, write, false, seed, limits, classic, &|_| {
+        Ok(true)
+    })
+    .await
 }
 
-async fn read_data_response_boundary_seeded<R, W>(
+/// `probe` tells whether a response is complete. It is asked only after a RESET.
+#[allow(clippy::too_many_arguments)]
+async fn read_data_response_boundary_seeded<R, W, P>(
     read: &mut R,
     cx: Option<&Cx>,
     write: &Arc<AsyncMutex<W>>,
     in_pipeline: bool,
     seed: Option<IncomingPacket>,
     limits: ProtocolLimits,
-    classic: bool,
+    classic: Option<u8>,
+    probe: &P,
 ) -> Result<DataResponse>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + std::fmt::Debug + Unpin,
+    P: Fn(&[u8]) -> oracledb_protocol::Result<bool>,
 {
     let mut response = Vec::new();
     let mut pending_packet = seed;
@@ -10936,6 +11337,10 @@ where
                     reset_after_marker_recovery_with_limits(read, write, &packet, limits).await?
                 }
             };
+            // The server breaks off where it is, often inside a row, and starts
+            // again with the error. The reference does so too: its
+            // `message.process()` begins anew with the packets after the reset.
+            response.clear();
             after_reset = true;
             continue;
         }
@@ -10954,7 +11359,9 @@ where
                 .map_err(|_| oracledb_protocol::ProtocolError::TtcDecode("invalid flags"))?,
         );
         let ends = data_packet_ends_response(flags, payload)
-            || (after_reset && post_reset_packet_ends_response(payload));
+            || (after_reset
+                && post_reset_packet_ends_response(payload)
+                && !matches!(probe(&[&response, payload].concat()), Ok(false)));
         // Single-packet passthrough (bead rust-oracledb-0n0): when the whole
         // response is ONE DATA packet (nothing accumulated yet AND this packet
         // ends the response), move the packet's owned buffer into `response` and
@@ -10992,8 +11399,10 @@ where
         // surface a spurious ConnectionClosed instead of the real CallTimeout /
         // Cancelled (bead rust-oracledb-99xu). Gated on `classic` so the 23ai
         // flag-framed path (and its wide-row false-positive guard) is untouched.
-        if classic && classic_connect_response_is_complete(&response, limits).unwrap_or(false) {
-            break;
+        if let Some(ttc_field_version) = classic {
+            if auth_response_is_complete(&response, ttc_field_version, limits).unwrap_or(false) {
+                break;
+            }
         }
     }
     // A flush-out-binds response ends with the FLUSH_OUT_BINDS message byte
@@ -11008,7 +11417,11 @@ where
     })
 }
 
+const PACKET_HEADER_LEN: usize = 8;
 const TNS_PACKET_TYPE_MARKER: u8 = 12;
+/// A notice of the server, for example that its service is being drained. It
+/// belongs to no response and can come at any time.
+const TNS_PACKET_TYPE_CONTROL: u8 = 14;
 const TNS_MARKER_TYPE_BREAK: u8 = 1;
 const TNS_MARKER_TYPE_INTERRUPT: u8 = 3;
 const TNS_MARKER_TYPE_RESET: u8 = 2;
@@ -11162,6 +11575,7 @@ struct InactivityRead<'a, R> {
     inner: &'a mut R,
     timeout: Option<Duration>,
     idle_sleep: Option<std::pin::Pin<Box<time::Sleep>>>,
+    started: Option<Arc<AtomicBool>>,
 }
 
 impl<'a, R> InactivityRead<'a, R> {
@@ -11170,7 +11584,14 @@ impl<'a, R> InactivityRead<'a, R> {
             inner,
             timeout,
             idle_sleep: None,
+            started: None,
         }
+    }
+
+    /// Set `started` when the first bytes arrive.
+    fn noting(mut self, started: Arc<AtomicBool>) -> Self {
+        self.started = Some(started);
+        self
     }
 }
 
@@ -11189,6 +11610,9 @@ where
             std::task::Poll::Ready(Ok(())) => {
                 if buffer.filled().len() > filled_before {
                     this.idle_sleep = None;
+                    if let Some(started) = this.started.take() {
+                        started.store(true, Ordering::Relaxed);
+                    }
                 }
                 std::task::Poll::Ready(Ok(()))
             }
@@ -11229,6 +11653,8 @@ fn map_inactivity_timeout<U>(result: Result<U>) -> Result<U> {
     }
 }
 
+/// Reads the next packet that is not a notice of the server. The reference skips
+/// those as well (packet.pyx `_process_packet`).
 async fn read_packet_with_limits<R>(
     stream: &mut R,
     width: PacketLengthWidth,
@@ -11237,8 +11663,26 @@ async fn read_packet_with_limits<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut header = [0u8; 8];
-    stream.read_exact(&mut header).await?;
+    loop {
+        let mut header = [0u8; PACKET_HEADER_LEN];
+        stream.read_exact(&mut header).await?;
+        let packet = read_packet_after_header(stream, header, width, limits).await?;
+        if packet.packet_type != TNS_PACKET_TYPE_CONTROL {
+            return Ok(packet);
+        }
+        trace_connect_bytes("CONTROL packet skipped", &packet.payload);
+    }
+}
+
+async fn read_packet_after_header<R>(
+    stream: &mut R,
+    header: [u8; PACKET_HEADER_LEN],
+    width: PacketLengthWidth,
+    limits: ProtocolLimits,
+) -> Result<IncomingPacket>
+where
+    R: AsyncRead + Unpin,
+{
     let [len0, len1, len2, len3, packet_type, packet_flags, _, _] = header;
     let declared = match width {
         PacketLengthWidth::Legacy16 => usize::from(u16::from_be_bytes([len0, len1])),
@@ -11959,13 +12403,74 @@ fn session_capabilities(
 /// not the session moved; the container it reports tells which.
 const ORA_SET_CONTAINER_FAILED: u32 = 24964;
 
-/// The driver could not convert a value of an otherwise complete response.
-fn is_db_time_zone_error(err: &oracledb_protocol::ProtocolError) -> bool {
+/// The driver could not convert a value of a complete response.
+fn is_value_error(err: &oracledb_protocol::ProtocolError) -> bool {
+    use oracledb_protocol::ProtocolError::{
+        NamedDbTimeZone, OsonInvalid, OsonNotEncoded, OsonTypeNotSupported, TtcDecode,
+        UnknownDbTimeZone,
+    };
     matches!(
         err,
-        oracledb_protocol::ProtocolError::NamedDbTimeZone { .. }
-            | oracledb_protocol::ProtocolError::UnknownDbTimeZone { .. }
+        NamedDbTimeZone { .. }
+            | UnknownDbTimeZone { .. }
+            | TtcDecode(_)
+            | OsonInvalid(_)
+            | OsonNotEncoded(_)
+            | OsonTypeNotSupported(_)
     )
+}
+
+/// What [`Connection::close_interrupted_execute`] needs to know.
+struct Executing {
+    held_cursor: u32,
+    /// The first bind row, if it takes values back or passes cursors. The other
+    /// binds are NULL here.
+    binds: Vec<Vec<BindValue>>,
+    options: ExecuteOptions,
+}
+
+/// Leaves out the bind values.
+impl std::fmt::Debug for Executing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Executing")
+            .field("held_cursor", &self.held_cursor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Executing {
+    fn new(held_cursor: u32, bind_rows: &[Vec<BindValue>], options: ExecuteOptions) -> Self {
+        let keep = |value: &BindValue| {
+            cursor_logic::bind_value_is_output(value) || bound_cursor_id(value).is_some()
+        };
+        let row = bind_rows.first().filter(|row| row.iter().any(keep));
+        let value = |value: &BindValue| {
+            if keep(value) {
+                value.clone()
+            } else {
+                BindValue::Null
+            }
+        };
+        Self {
+            held_cursor,
+            binds: row
+                .map(|row| row.iter().map(value).collect())
+                .into_iter()
+                .collect(),
+            options,
+        }
+    }
+}
+
+/// See [`Connection::release_dropped_cursors`].
+pub(crate) type DroppedCursors = Arc<std::sync::Mutex<Vec<u32>>>;
+
+pub(crate) fn lock_dropped_cursors(
+    cursors: &DroppedCursors,
+) -> std::sync::MutexGuard<'_, Vec<u32>> {
+    cursors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn next_ttc_sequence(seq_num: &mut u8) -> u8 {
@@ -14521,7 +15026,10 @@ mod tests {
             in_use_cursors: HashSet::new(),
             lob_prefetch_cursors: BTreeSet::new(),
             copied_cursors: HashSet::new(),
+            failed_cursors: HashSet::new(),
             cursors_to_close: Vec::new(),
+            executing: None,
+            dropped_cursors: DroppedCursors::default(),
             sessionless_data: None,
             notification_buffer: Vec::new(),
             notification_header_consumed: false,
@@ -15669,7 +16177,17 @@ mod tests {
     fn classic_probe_only_accepts_success_or_terminal_server_error() {
         use oracledb_protocol::ProtocolError;
         assert!(response_complete(Ok(())).unwrap());
-        assert!(!response_complete::<()>(Err(ProtocolError::TtcDecode("short"))).unwrap());
+        let status = [oracledb_protocol::thin::TNS_MSG_TYPE_STATUS, 0, 0];
+        for end in 0..=status.len() {
+            let parsed = oracledb_protocol::thin::parse_query_response(
+                &status[..end],
+                ClientCapabilities::default(),
+            );
+            assert_eq!(response_complete(parsed).unwrap(), end == status.len());
+        }
+        // More bytes do not change this one.
+        let undecodable = ProtocolError::TtcDecode("invalid ub4 length");
+        assert!(response_complete::<()>(Err(undecodable)).is_err());
         for error in [
             ProtocolError::ServerError("ORA-00942: missing table".into()),
             ProtocolError::ServerErrorWithRowCount {
@@ -15972,7 +16490,13 @@ mod tests {
     }
 
     fn is_refused_ltz<T>(result: &Result<T>) -> bool {
-        matches!(result, Err(Error::Protocol(err)) if is_db_time_zone_error(err))
+        use oracledb_protocol::ProtocolError::{NamedDbTimeZone, UnknownDbTimeZone};
+        matches!(
+            result,
+            Err(Error::Protocol(
+                NamedDbTimeZone { .. } | UnknownDbTimeZone { .. }
+            ))
+        )
     }
 
     /// Answers each entry of `script` after reading that many request packets,
@@ -16005,6 +16529,380 @@ mod tests {
             run(&cx, &mut connection).await
         })?;
         Ok((value, server.join().expect("scripted server joins")?))
+    }
+
+    /// Makes `connection` one to Oracle 18c: nothing marks the end of a response.
+    fn speak_to_18c(connection: &mut Connection) {
+        connection.supports_end_of_response = false;
+        connection.capabilities.ttc_field_version = 11;
+        connection.core.ttc_field_version = 11;
+    }
+
+    /// Answer of Oracle 18c to an insert of 19 rows, as recorded in
+    /// `classic_responses.txt` of the protocol crate.
+    fn insert_of_19_rows() -> Vec<u8> {
+        decode_golden_packet_hex(concat!(
+            "080106036fd0a200010401010000000000040102024c4101130000000104010c020000",
+            "00000003019b45010c000202f3011200000b000101010d0d0100019b45000c000002f3",
+            "0012000000000113",
+        ))
+    }
+
+    async fn execute_dml(cx: &Cx, connection: &mut Connection) -> Result<QueryResult> {
+        let sql = "insert into t select level from dual connect by level <= 19";
+        connection
+            .execute_raw(cx, sql, 1, &[], ExecuteOptions::default(), None)
+            .await
+    }
+
+    /// Before 21c the row count is the last byte of the answer, and 19 is also
+    /// the message FLUSH_OUT_BINDS. Taken for it, the driver would ask for more
+    /// and wait forever.
+    #[test]
+    fn nineteen_inserted_rows_are_not_a_request_for_more() -> Result<()> {
+        let answer = insert_of_19_rows();
+        assert_eq!(answer.last(), Some(&TNS_MSG_TYPE_FLUSH_OUT_BINDS));
+        for cut in 1..=answer.len() {
+            let (first, rest) = answer.split_at(cut);
+            let mut packets = data_packet(first, false);
+            if !rest.is_empty() {
+                packets.extend(data_packet(rest, false));
+            }
+            let (counts, requests) = with_scripted_server(
+                vec![(1, packets.clone()), (1, packets)],
+                async |cx, connection| {
+                    speak_to_18c(connection);
+                    let first = execute_dml(cx, connection).await?.row_count;
+                    Ok([first, execute_dml(cx, connection).await?.row_count])
+                },
+            )?;
+            assert_eq!(counts, [19, 19], "cut after {cut} bytes");
+            assert_eq!(requests.len(), 2);
+        }
+        Ok(())
+    }
+
+    /// The message itself still gets its reply, alone in a packet or not.
+    #[test]
+    fn a_classic_server_gets_its_flush_out_binds_reply() -> Result<()> {
+        let bind = BindValue::ReturnOutput {
+            ora_type_num: oracledb_protocol::thin::ORA_TYPE_NUM_NUMBER,
+            csfrm: 0,
+            buffer_size: 22,
+        };
+        let no_rows = [oracledb_protocol::thin::TNS_MSG_TYPE_ROW_DATA, 0];
+        let flush = [TNS_MSG_TYPE_FLUSH_OUT_BINDS];
+        let together = data_packet(&[&no_rows[..], &flush].concat(), false);
+        let apart = [data_packet(&no_rows, false), data_packet(&flush, false)].concat();
+        for request in [together, apart] {
+            let (count, requests) = with_scripted_server(
+                vec![(1, request), (1, data_packet(&insert_of_19_rows(), false))],
+                async |cx, connection| {
+                    speak_to_18c(connection);
+                    let sql = "delete from t where id = 0 returning id into :1";
+                    let binds = [vec![bind.clone()]];
+                    let options = ExecuteOptions::default();
+                    let result = connection.execute_raw(cx, sql, 1, &binds, options, None);
+                    Ok(result.await?.row_count)
+                },
+            )?;
+            assert_eq!(count, 19);
+            assert_eq!(requests[1], flush);
+        }
+        Ok(())
+    }
+
+    /// A packet that only ends the response before it is not an answer, whether
+    /// it comes before the next request or after it.
+    #[test]
+    fn a_late_end_marker_is_not_the_next_answer() -> Result<()> {
+        let answer = data_packet(&insert_of_19_rows(), false);
+        let marker = data_packet(&[TNS_MSG_TYPE_END_OF_RESPONSE], false);
+        let early = vec![
+            (1, [&answer[..], &marker, &marker].concat()),
+            (1, answer.clone()),
+        ];
+        let late = vec![(1, answer.clone()), (1, [&marker[..], &answer].concat())];
+        for script in [early, late] {
+            let (counts, _) = with_scripted_server(script, async |cx, connection| {
+                speak_to_18c(connection);
+                let first = execute_dml(cx, connection).await?.row_count;
+                Ok([first, execute_dml(cx, connection).await?.row_count])
+            })?;
+            assert_eq!(counts, [19, 19]);
+        }
+        Ok(())
+    }
+
+    /// Anything else the server sent without being asked would be the answer to
+    /// the next request, and shift all that follow. The session ends instead.
+    #[test]
+    fn bytes_nobody_asked_for_end_the_session() -> Result<()> {
+        let answer = data_packet(&insert_of_19_rows(), false);
+        for (classic, first) in [(true, answer.clone()), {
+            let mut answer = insert_of_19_rows();
+            answer.push(TNS_MSG_TYPE_END_OF_RESPONSE);
+            (false, data_packet(&answer, true))
+        }] {
+            for extra in [&answer[..], &answer[..5]] {
+                let (error, requests) = with_scripted_server(
+                    vec![(1, [&first[..], extra].concat())],
+                    async |cx, connection| {
+                        speak_to_18c(connection);
+                        connection.supports_end_of_response = !classic;
+                        execute_dml(cx, connection).await?;
+                        let error = execute_dml(cx, connection).await.expect_err("unread bytes");
+                        assert!(connection.is_dead());
+                        Ok(error)
+                    },
+                )?;
+                assert!(matches!(error, Error::ConnectionClosed(_)), "{error:?}");
+                assert_eq!(requests.len(), 1, "the second request must not be sent");
+            }
+        }
+        Ok(())
+    }
+
+    /// The server stops inside a row, resets the call and sends the error. The
+    /// text of this one is 29 bytes long, so that a packet cut right before it
+    /// ends with the byte END_OF_RESPONSE.
+    #[test]
+    fn an_error_replaces_the_row_it_interrupts() -> Result<()> {
+        let recorded = decode_golden_packet_hex(concat!(
+            "040101024c3f01020205c4000001040108030000000000000000000000000900000000",
+            "00000205c40102244f52412d30313437363a2064697669736f7220697320657175616c",
+            "20746f207a65726f0a",
+        ));
+        const TEXT: &str = "ORA-01476: divisor is zero!!\n";
+        let text_at = recorded.len() - 37;
+        assert_eq!(recorded[text_at], 36);
+        let mut error = recorded[..text_at].to_vec();
+        error.push(TNS_MSG_TYPE_END_OF_RESPONSE);
+        error.extend_from_slice(TEXT.as_bytes());
+        assert_eq!(
+            error.len(),
+            text_at + 1 + usize::from(TNS_MSG_TYPE_END_OF_RESPONSE)
+        );
+
+        let mut rows = synthetic_open_borrowed_fetch_response("12345");
+        assert_eq!(rows.pop(), Some(TNS_MSG_TYPE_END_OF_RESPONSE));
+        for (classic, interrupted, cut) in (0..=rows.len())
+            .map(|interrupted| (true, interrupted, error.len()))
+            .chain((0..=rows.len()).map(|interrupted| (false, interrupted, error.len())))
+            .chain((1..error.len()).map(|cut| (true, 5, cut)))
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let begun = data_packet(&rows[..interrupted], false);
+            let (first, rest) = error.split_at(cut);
+            let mut ending = data_packet(first, !classic);
+            if !rest.is_empty() {
+                ending.extend(data_packet(rest, false));
+            }
+            let answer = data_packet(
+                &[&insert_of_19_rows()[..], &[TNS_MSG_TYPE_END_OF_RESPONSE]].concat(),
+                true,
+            );
+            let server = thread::spawn(move || -> std::io::Result<()> {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                read_one_wire_data_payload(&mut socket);
+                socket.write_all(&begun)?;
+                socket.write_all(&marker_packet(TNS_MARKER_TYPE_BREAK))?;
+                assert_eq!(read_marker_type(&mut socket), TNS_MARKER_TYPE_RESET);
+                socket.write_all(&marker_packet(TNS_MARKER_TYPE_RESET))?;
+                socket.write_all(&ending)?;
+                read_one_wire_data_payload(&mut socket);
+                socket.write_all(&answer)
+            });
+            let columns = [
+                ColumnMetadata::new("N", oracledb_protocol::thin::ORA_TYPE_NUM_NUMBER)
+                    .with_buffer_size(22)
+                    .with_max_size(22),
+            ];
+            let runtime = build_io_runtime()?;
+            runtime.block_on(async {
+                let cx = test_cx()?;
+                let stream = TcpStream::connect(addr).await?;
+                let (read, write) = transport::plain_split(stream);
+                let mut connection = loopback_connection(read, write);
+                speak_to_18c(&mut connection);
+                connection.supports_end_of_response = !classic;
+                let what = format!("classic {classic}, {interrupted} bytes of rows, cut {cut}");
+                let error = connection
+                    .fetch_rows_with_columns(&cx, 42, 2, &columns, None)
+                    .await
+                    .expect_err("the server's error");
+                assert!(
+                    error.to_string().contains(TEXT.trim_end()),
+                    "{what}: {error}"
+                );
+                let next = execute_dml(&cx, &mut connection).await;
+                assert_eq!(next.expect(&what).row_count, 19, "{what}");
+                Ok::<_, Error>(())
+            })?;
+            server.join().expect("server joins")?;
+        }
+        Ok(())
+    }
+
+    /// A server sends a notice when, for example, its service is drained. It can
+    /// come between two requests, before an answer or inside one, and ends nothing.
+    #[test]
+    fn a_notice_of_the_server_leaves_the_session_usable() -> Result<()> {
+        let notice = |body: &[u8]| {
+            encode_packet(
+                TNS_PACKET_TYPE_CONTROL,
+                0,
+                None,
+                body,
+                PacketLengthWidth::Large32,
+            )
+            .expect("encode notice")
+        };
+        let notices = [
+            notice(&[0, 9]),
+            notice(&[0, 8, 0, 0, 0, 0, 0, 0, 0x30, 0x39]),
+        ]
+        .concat();
+        let mut answer = insert_of_19_rows();
+        answer.push(TNS_MSG_TYPE_END_OF_RESPONSE);
+        let (begun, rest) = answer.split_at(20);
+        let first = [&data_packet(&answer, true)[..], &notices].concat();
+        let second = [
+            &notices[..],
+            &data_packet(begun, false),
+            &notices,
+            &data_packet(rest, true),
+        ]
+        .concat();
+        with_scripted_server(vec![(1, first), (1, second)], async |cx, connection| {
+            speak_to_18c(connection);
+            connection.supports_end_of_response = true;
+            for _ in 0..2 {
+                assert_eq!(execute_dml(cx, connection).await?.row_count, 19);
+                assert!(connection.transaction_in_progress());
+                assert!(!connection.is_dead());
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The errors of an array insert come after a reset and in several packets.
+    /// Offsets 19 and 29 are also the messages that end a response, so a packet
+    /// can end with such a byte before the response does.
+    #[test]
+    fn batch_errors_may_be_cut_after_any_byte() -> Result<()> {
+        const FAILED_ROWS: u8 = 30;
+        let mut answer = oracledb_protocol::wire::TtcWriter::new();
+        answer.write_u8(oracledb_protocol::thin::TNS_MSG_TYPE_ERROR);
+        answer.write_raw(&[0; 7]); // status to array errors, cursor
+        answer.write_raw(&[0; 7]); // position, five skipped bytes, warnings
+        answer.write_raw(&[0; 5]); // rowid
+        answer.write_raw(&[0; 6]); // OS error, two skipped bytes, padding, iterations, OER
+        answer.write_ub2(u16::from(FAILED_ROWS));
+        answer.write_u8(FAILED_ROWS);
+        for _ in 0..FAILED_ROWS {
+            answer.write_ub2(1438);
+        }
+        answer.write_ub4(u32::from(FAILED_ROWS));
+        answer.write_u8(FAILED_ROWS);
+        for offset in 0..FAILED_ROWS {
+            answer.write_ub4(u32::from(offset));
+        }
+        answer.write_ub2(0); // messages
+        answer.write_ub4(24381);
+        answer.write_ub8(0);
+        answer.write_raw(&[0; 2]); // SQL type, checksum
+        answer
+            .write_bytes_with_length(b"ORA-24381: error(s) in array DML")
+            .expect("text");
+        answer.write_u8(TNS_MSG_TYPE_END_OF_RESPONSE);
+        let answer = answer.into_bytes();
+        let cuts = (1..answer.len())
+            .filter(|cut| post_reset_packet_ends_response(&answer[..*cut]))
+            .collect::<Vec<_>>();
+        assert!(cuts.len() >= 2, "{cuts:?}");
+        for cut in cuts {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let (begun, rest) = answer.split_at(cut);
+            let packets = [data_packet(begun, false), data_packet(rest, false)].concat();
+            let next = [&insert_of_19_rows()[..], &[TNS_MSG_TYPE_END_OF_RESPONSE]].concat();
+            let next = data_packet(&next, true);
+            let server = thread::spawn(move || -> std::io::Result<()> {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                read_one_wire_data_payload(&mut socket);
+                socket.write_all(&marker_packet(TNS_MARKER_TYPE_BREAK))?;
+                assert_eq!(read_marker_type(&mut socket), TNS_MARKER_TYPE_RESET);
+                socket.write_all(&marker_packet(TNS_MARKER_TYPE_RESET))?;
+                socket.write_all(&packets)?;
+                read_one_wire_data_payload(&mut socket);
+                socket.write_all(&next)
+            });
+            build_io_runtime()?.block_on(async {
+                let cx = test_cx()?;
+                let stream = TcpStream::connect(addr).await?;
+                let (read, write) = transport::plain_split(stream);
+                let mut connection = loopback_connection(read, write);
+                let failed = execute_dml(&cx, &mut connection).await?;
+                let offsets = failed.batch_errors.iter().map(|error| error.offset());
+                assert!(offsets.eq(0..u32::from(FAILED_ROWS)), "cut {cut}");
+                connection.capabilities.ttc_field_version = 11;
+                assert_eq!(execute_dml(&cx, &mut connection).await?.row_count, 19);
+                Ok::<_, Error>(())
+            })?;
+            server.join().expect("server joins")?;
+        }
+        Ok(())
+    }
+
+    /// The driver claims the end-of-response protocol only to a server that
+    /// announced it, as python-oracledb does.
+    #[test]
+    fn fast_auth_claims_the_end_of_response_protocol_only_if_announced() -> Result<()> {
+        const FLAGS: usize = 33;
+        const HAS_END_OF_RESPONSE: u8 = 0x02;
+        let accept = decode_golden_packet_hex(include_str!(
+            "../../oracledb-protocol/tests/golden/free23_accept_payload.hex"
+        ));
+        assert_eq!(accept[FLAGS], 0x1a);
+        let first_request = |accept: Vec<u8>| -> Result<Vec<u8>> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let server = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                read_tns_packet_sync(&mut socket)?;
+                send_tns_packet_sync(&mut socket, TNS_PACKET_TYPE_ACCEPT, &accept)?;
+                Ok(read_one_wire_data_payload(&mut socket))
+            });
+            let options = ConnectOptions::new(
+                format!("127.0.0.1:{}/svc", addr.port()),
+                "user",
+                "password",
+                identity(),
+            );
+            build_io_runtime()?.block_on(async {
+                let cx = test_cx()?;
+                let connected = Connection::connect(&cx, options).await;
+                assert!(connected.is_err(), "the server hangs up");
+                Ok::<_, Error>(())
+            })?;
+            Ok(server.join().expect("server joins")?)
+        };
+        let mut silent = accept.clone();
+        silent[FLAGS] &= !HAS_END_OF_RESPONSE;
+        let (claimed, silent) = (first_request(accept)?, first_request(silent)?);
+        assert_eq!(claimed.len(), silent.len());
+        let differences = std::iter::zip(&claimed, &silent)
+            .filter(|(claimed, silent)| claimed != silent)
+            .map(|(claimed, silent)| (claimed & !silent, silent & !claimed))
+            .collect::<Vec<_>>();
+        assert_eq!(differences, [(0x20, 0)]);
+        Ok(())
     }
 
     /// Refusing a value must not hide what the statement did on the server.
@@ -16330,6 +17228,468 @@ mod tests {
         payload.into_bytes()
     }
 
+    /// Without an end marker, the completion check parses what has arrived. A
+    /// date it could not convert looked like a response with more to come, and
+    /// the call waited forever.
+    #[test]
+    fn a_date_outside_the_range_does_not_hang_a_classic_session() -> Result<()> {
+        use oracledb_protocol::thin::{
+            ORA_TYPE_NUM_DATE, ORA_TYPE_NUM_TIMESTAMP_LTZ, TNS_MSG_TYPE_ROW_DATA,
+            TNS_MSG_TYPE_STATUS,
+        };
+        let end_of_range = QueryValue::DateTime {
+            year: 9999,
+            month: 12,
+            day: 31,
+            hour: 23,
+            minute: 59,
+            second: 59,
+            nanosecond: 0,
+        };
+        for (ora_type_num, date, expected) in [
+            (
+                ORA_TYPE_NUM_TIMESTAMP_LTZ,
+                [200, 100, 1, 1, 5, 60, 60],
+                Some(end_of_range),
+            ),
+            (
+                ORA_TYPE_NUM_TIMESTAMP_LTZ,
+                [100, 100, 0, 0, 21, 31, 1],
+                None,
+            ),
+            (ORA_TYPE_NUM_DATE, [100, 100, 0, 0, 1, 1, 1], None),
+        ] {
+            let mut row = vec![TNS_MSG_TYPE_ROW_DATA, 7];
+            row.extend(date);
+            let mut end = row.clone();
+            end.extend([TNS_MSG_TYPE_STATUS, 0, 0]);
+            let response = [data_packet(&row, false), data_packet(&end, false)].concat();
+            let column = ColumnMetadata::new("V", ora_type_num)
+                .with_buffer_size(11)
+                .with_max_size(11);
+            let script = vec![(1, response.clone()), (1, response)];
+            with_scripted_server(script, async |cx, connection| {
+                connection.supports_end_of_response = false;
+                connection.capabilities.db_time_zone = DbTimeZone::Fixed {
+                    offset_minutes: 300,
+                };
+                for _ in 0..2 {
+                    let columns = std::slice::from_ref(&column);
+                    let result = connection
+                        .fetch_rows_with_columns(cx, 42, 2, columns, None)
+                        .await;
+                    match (&result, &expected) {
+                        (Ok(page), Some(value)) => assert_eq!(page.cell(1, 0), Some(value)),
+                        (Err(Error::Protocol(error)), None) => {
+                            assert!(error.to_string().contains("DATE"), "{error}");
+                        }
+                        _ => panic!("{date:?}: {result:?}"),
+                    }
+                    assert!(!connection.is_dead());
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Like a refused time zone, a date the driver cannot read must not hide
+    /// what the statement did.
+    #[test]
+    fn an_unreadable_date_keeps_transaction_state_and_closes_the_cursor() -> Result<()> {
+        let mut response = returning_ltz_response(false);
+        let date = [120, 126, 6, 1];
+        let at = response.windows(4).position(|bytes| bytes == date);
+        response[at.expect("the returned value") + 2] = 0;
+        let script = vec![(1, data_packet(&response, true))];
+        with_scripted_server(script, async |cx, connection| {
+            connection.capabilities.db_time_zone = DbTimeZone::UTC;
+            let sql = "update t set v = v where id = 1 returning v into :1";
+            let binds = [returning_ltz_bind()];
+            let result = connection
+                .execute_raw(cx, sql, 1, &binds, ExecuteOptions::default(), None)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Protocol(
+                        oracledb_protocol::ProtocolError::TtcDecode("invalid DATE month")
+                    ))
+                ),
+                "{result:?}"
+            );
+            assert!(connection.transaction_in_progress());
+            assert_eq!(connection.cursors_to_close, [42]);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The update is done when the driver finds that it cannot return the value,
+    /// here because it did not fit into its buffer or is no JSON. Before 23ai the
+    /// call also waited forever.
+    #[test]
+    fn a_value_that_cannot_be_returned_keeps_the_transaction_state() -> Result<()> {
+        use oracledb_protocol::thin::{ORA_TYPE_NUM_JSON, ORA_TYPE_NUM_VARCHAR};
+        let mut json = oracledb_protocol::wire::TtcWriter::new();
+        json.write_ub4(3);
+        json.write_ub8(3);
+        json.write_ub4(8060);
+        json.write_raw(&[3, 1, 2, 3, 0]); // image, no locator
+        let cases = [
+            (
+                ORA_TYPE_NUM_VARCHAR,
+                vec![2, b'a', b'b'],
+                5,
+                "truncated DML RETURNING value",
+            ),
+            (ORA_TYPE_NUM_JSON, json.into_bytes(), 0, "OSON"),
+        ];
+        for (ora_type_num, value, length, message) in cases {
+            let mut payload = oracledb_protocol::wire::TtcWriter::new();
+            payload.write_u8(oracledb_protocol::thin::TNS_MSG_TYPE_ROW_DATA);
+            payload.write_ub4(1); // one row returned
+            payload.write_raw(&value);
+            payload.write_sb4(length);
+            end_of_call(&mut payload, 42, true);
+            let response = payload.into_bytes();
+            let (head, tail) = response.split_at(3 + value.len());
+            let ended = [&response[..], &[TNS_MSG_TYPE_END_OF_RESPONSE]].concat();
+            for (classic, packets) in [
+                (
+                    true,
+                    vec![data_packet(head, false), data_packet(tail, false)],
+                ),
+                (false, vec![data_packet(&ended, true)]),
+            ] {
+                let script = vec![(1, packets.concat())];
+                with_scripted_server(script, async |cx, connection| {
+                    connection.supports_end_of_response = !classic;
+                    let sql = "update t set v = v where id = 1 returning v into :1";
+                    let bind = BindValue::ReturnOutput {
+                        ora_type_num,
+                        csfrm: 1,
+                        buffer_size: 2,
+                    };
+                    let error = connection
+                        .execute_raw(cx, sql, 1, &[vec![bind]], ExecuteOptions::default(), None)
+                        .await
+                        .expect_err("no value");
+                    assert!(error.to_string().contains(message), "{error}");
+                    assert!(!connection.is_dead());
+                    assert!(connection.core.response_started.load(Ordering::Relaxed));
+                    assert!(connection.transaction_in_progress());
+                    assert_eq!(connection.cursors_to_close, [42]);
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The server names the cursor of an interrupted execute in one of two
+    /// places: in the error that ends the cancel, or, when the call was already
+    /// over, in its own response.
+    #[test]
+    fn an_interrupted_execute_leaves_no_cursor_open() -> Result<()> {
+        let done = |cursor_id, txn| {
+            let mut payload = oracledb_protocol::wire::TtcWriter::new();
+            end_of_call(&mut payload, cursor_id, txn);
+            payload.write_u8(TNS_MSG_TYPE_END_OF_RESPONSE);
+            payload.into_bytes()
+        };
+        let with_value = {
+            use oracledb_protocol::thin::{TNS_MSG_TYPE_IO_VECTOR, TNS_MSG_TYPE_ROW_DATA};
+            let mut payload = oracledb_protocol::wire::TtcWriter::new();
+            // Two binds: IN and OUT.
+            payload.write_raw(&[TNS_MSG_TYPE_IO_VECTOR, 0, 1, 2, 0, 0, 0, 0, 0, 32, 16]);
+            payload.write_raw(&[TNS_MSG_TYPE_ROW_DATA, 1, b'x', 0]);
+            [payload.into_bytes(), done(42, true)].concat()
+        };
+        let binds = [vec![
+            BindValue::Text("secret".into()),
+            BindValue::Output {
+                ora_type_num: oracledb_protocol::thin::ORA_TYPE_NUM_VARCHAR,
+                csfrm: 1,
+                buffer_size: 10,
+            },
+        ]];
+        let cached = ExecuteOptions::default().with_cursor_id(42);
+        let new = ExecuteOptions::default();
+        let nothing = Vec::new;
+        for (held, options, partial, in_flight, trailing, txn) in [
+            (0, new, false, nothing(), failed_page_response(42), false),
+            (0, new, false, done(42, true), failed_page_response(0), true),
+            (0, new, false, with_value, failed_page_response(0), true),
+            (0, new, true, done(7, true), failed_page_response(42), false),
+            (0, cached, false, nothing(), failed_page_response(0), false),
+            (
+                42,
+                cached,
+                false,
+                nothing(),
+                failed_page_response(42),
+                false,
+            ),
+        ] {
+            with_scripted_server(Vec::new(), async |_cx, connection| {
+                let executing = Executing::new(held, &binds, options);
+                assert_eq!(executing.binds[0][0], BindValue::Null);
+                assert!(!format!("{executing:?}").contains("secret"));
+                connection.executing = Some(executing);
+                let started = &connection.core.response_started;
+                started.store(partial, Ordering::Relaxed);
+                connection.in_use_cursors.insert(42);
+                let drained = [in_flight, trailing];
+                connection.close_interrupted_execute(&drained);
+                if held == 0 {
+                    assert_eq!(connection.cursors_to_close, [42]);
+                    assert!(connection.in_use_cursors.is_empty());
+                } else {
+                    // Its owner still has the number.
+                    assert!(connection.cursors_to_close.is_empty());
+                    assert_eq!(connection.failed_cursors, HashSet::from([42]));
+                }
+                assert_eq!(connection.transaction_in_progress(), txn);
+                // Nothing is left for the next call that gets interrupted.
+                connection.cursors_to_close.clear();
+                connection.failed_cursors.clear();
+                connection.close_interrupted_execute(&drained);
+                assert!(connection.cursors_to_close.is_empty());
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// ORA-01476 for `cursor_id`.
+    fn failed_page_response(cursor_id: u16) -> Vec<u8> {
+        let mut payload = oracledb_protocol::wire::TtcWriter::new();
+        end_of_call(&mut payload, cursor_id, false);
+        let mut payload = payload.into_bytes();
+        let numbers = payload.len() - 4;
+        payload.splice(numbers.., [2, 0x05, 0xc4, 0, 1, 3, 0]); // 1476, SQL type 3
+        payload.push(10);
+        payload.extend(b"ORA-01476:");
+        payload.push(TNS_MSG_TYPE_END_OF_RESPONSE);
+        payload
+    }
+
+    /// The answer to a statement that has nothing to report.
+    fn plain_response() -> Vec<u8> {
+        let mut payload = oracledb_protocol::wire::TtcWriter::new();
+        end_of_call(&mut payload, 0, false);
+        payload.write_u8(TNS_MSG_TYPE_END_OF_RESPONSE);
+        payload.into_bytes()
+    }
+
+    /// The server gives a closed cursor's number to the next statement. As long
+    /// as the caller can still use the number, the cursor has to stay open.
+    #[test]
+    fn a_failed_cursor_keeps_its_number_until_the_caller_returns_it() -> Result<()> {
+        const NEXT: &str = "begin null; end;";
+        let execute = async |cx: &Cx, connection: &mut Connection, options| {
+            connection
+                .execute_raw(cx, NEXT, 1, &[], options, None)
+                .await
+        };
+        // Which request fails: a fetch, or executing the open cursor again.
+        for (executed, close) in [(false, false), (false, true), (true, false), (true, true)] {
+            let script = vec![
+                (1, data_packet(&failed_page_response(42), true)),
+                (1, data_packet(&plain_response(), true)),
+                (1, data_packet(&plain_response(), true)),
+            ];
+            let ((), requests) = with_scripted_server(script, async |cx, connection| {
+                connection.in_use_cursors.insert(42);
+                let options = ExecuteOptions::default();
+                let held = options.with_cursor_id(42);
+                let outcome = if executed {
+                    execute(cx, connection, held).await
+                } else {
+                    connection.fetch_rows(cx, 42, 1, None).await
+                };
+                let code = outcome.as_ref().err().and_then(Error::ora_code);
+                assert_eq!(code, Some(1476), "{outcome:?}");
+                execute(cx, connection, options).await?;
+
+                let failed = |error: Option<Error>| {
+                    assert!(matches!(error, Some(Error::CursorFailed(42))), "{error:?}");
+                };
+                failed(connection.fetch_rows(cx, 42, 1, None).await.err());
+                failed(connection.fetch_rows_ref(cx, 42, 1, None).await.err());
+                failed(connection.fetch_rows_request(cx, 42, 1).await.err());
+                let defined = connection.define_and_fetch_rows_with_columns(cx, 42, 1, &[], None);
+                failed(defined.await.err());
+                failed(connection.scroll_cursor(cx, NEXT, 42, 1, 1, 1).await.err());
+                failed(execute(cx, connection, held).await.err());
+
+                if close {
+                    connection.close_cursor(42);
+                } else {
+                    connection.release_cursor(42);
+                }
+                execute(cx, connection, options).await?;
+                Ok(())
+            })?;
+            let closes_42 = |request: &Vec<u8>| {
+                let piggyback =
+                    oracledb_protocol::thin::build_close_cursors_piggyback(&[42], request[2], 24);
+                request.starts_with(&piggyback)
+            };
+            let closed: Vec<bool> = requests.iter().map(closes_42).collect();
+            assert_eq!(closed, [false, false, true], "{executed} {close}");
+        }
+        Ok(())
+    }
+
+    /// The server closes a nested cursor with its parent and can then give out
+    /// the number again. The new cursor must not be refused.
+    #[test]
+    fn a_number_the_server_gives_out_again_is_usable() -> Result<()> {
+        let nested = |cursor_id| {
+            Some(oracledb_protocol::thin::QueryValue::Cursor(Box::new(
+                oracledb_protocol::thin::CursorValue {
+                    cursor_id,
+                    columns: Vec::new(),
+                },
+            )))
+        };
+        with_scripted_server(Vec::new(), async |_cx, connection| {
+            connection.failed_cursors.extend([7, 8, 9, 10, 11]);
+            let first = QueryResult {
+                cursor_id: 7,
+                rows: vec![vec![None, nested(8)]],
+                out_values: vec![(0, nested(9))],
+                ..QueryResult::default()
+            };
+            connection.note_new_cursors(11, &first);
+            let second = QueryResult {
+                cursor_id: 11,
+                implicit_resultsets: Some(nested(10).into_iter().collect()),
+                ..QueryResult::default()
+            };
+            connection.note_new_cursors(11, &second);
+            assert_eq!(connection.failed_cursors, HashSet::from([11]));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The same for every request that returns a page.
+    #[test]
+    fn a_number_given_out_again_on_a_later_page_is_usable() -> Result<()> {
+        use oracledb_protocol::thin::{
+            ORA_TYPE_NUM_CURSOR, TNS_MSG_TYPE_ROW_DATA, TNS_MSG_TYPE_ROW_HEADER,
+        };
+        let mut page = vec![TNS_MSG_TYPE_ROW_HEADER, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0];
+        page.push(TNS_MSG_TYPE_ROW_DATA);
+        page.extend([0; 9]); // a description without columns
+        page.extend([1, 7]); // cursor 7
+        page.push(TNS_MSG_TYPE_END_OF_RESPONSE);
+        let columns = [ColumnMetadata::new("C", ORA_TYPE_NUM_CURSOR).with_buffer_size(4)];
+        for request in ["fetch", "borrowed", "overlapping", "define", "scroll"] {
+            let script = vec![(1, data_packet(&page, true))];
+            with_scripted_server(script, async |cx, connection| {
+                connection.cursor_columns.insert(42, columns.to_vec());
+                connection.failed_cursors.extend([7, 8]);
+                match request {
+                    "fetch" => {
+                        connection.fetch_rows(cx, 42, 1, None).await?;
+                    }
+                    "borrowed" => {
+                        connection.fetch_rows_ref(cx, 42, 1, None).await?;
+                    }
+                    "overlapping" => {
+                        connection.fetch_rows_request(cx, 42, 1).await?;
+                        connection.fetch_rows_ref_response(cx, 42, None).await?;
+                    }
+                    "define" => {
+                        connection
+                            .define_and_fetch_rows_with_columns(cx, 42, 1, &columns, None)
+                            .await?;
+                    }
+                    _ => {
+                        connection.scroll_cursor(cx, "select", 42, 1, 1, 1).await?;
+                    }
+                }
+                assert_eq!(connection.failed_cursors, HashSet::from([8]), "{request}");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Leaving the statement cache must not close a cursor under its owner.
+    #[test]
+    fn a_cursor_in_use_outlives_its_cache_entry() -> Result<()> {
+        with_scripted_server(Vec::new(), async |_cx, connection| {
+            connection.statement_cache_size = 1;
+            connection.in_use_cursors.insert(42);
+            connection.cursor_columns.insert(42, Vec::new());
+            connection.statement_cache_put("select a", 42, Vec::new());
+            connection.statement_cache_put("select b", 43, Vec::new());
+            connection.statement_cache_put("select c", 44, Vec::new());
+            assert_eq!(connection.cursors_to_close, [43]);
+            assert!(connection.cursor_columns.contains_key(&42));
+            connection.release_cursor(42);
+            connection.release_cursor(42);
+            assert_eq!(connection.cursors_to_close, [43, 42]);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Without a new container ID the session is where it was, but the time
+    /// zone can be unknown, for example after a call timeout during the query.
+    #[test]
+    fn a_switch_to_the_same_container_finds_the_unknown_time_zone() -> Result<()> {
+        const HOME: u32 = 1_506_701_346;
+        let fixed = |offset_minutes| DbTimeZone::Fixed { offset_minutes };
+        let ok = || (1, data_packet(&plain_response(), true));
+        let zone = (1, data_packet(&dbtimezone_response("+05:45"), true));
+        for (sql, script, expected) in [
+            // Once the zone is known, the second switch does not ask again.
+            (
+                "alter session set container=OTHER",
+                vec![ok(), zone, ok()],
+                fixed(345),
+            ),
+            (
+                "alter session set time_zone='UTC'",
+                vec![ok(), ok()],
+                DbTimeZone::OtherContainer,
+            ),
+        ] {
+            with_scripted_server(script, async |cx, connection| {
+                connection.home_db_id = Some(HOME);
+                connection.home_db_time_zone = fixed(300);
+                connection.capabilities.db_time_zone = DbTimeZone::OtherContainer;
+                for _ in 0..2 {
+                    connection
+                        .execute_raw(cx, sql, 1, &[], ExecuteOptions::default(), None)
+                        .await?;
+                    assert_eq!(connection.db_time_zone(), expected, "{sql}");
+                }
+                // Which container this is stays unknown; home is as before.
+                connection.note_container(Some(HOME));
+                assert_eq!(connection.db_time_zone(), fixed(300));
+                Ok(())
+            })?;
+        }
+
+        // A cancelled context sends nothing more.
+        let ((), requests) = with_scripted_server(Vec::new(), async |cx, connection| {
+            cx.cancel_with(CancelKind::User, Some("test cancel"));
+            let asked = connection.ask_db_time_zone(cx, None).await;
+            assert!(matches!(asked, Err(Error::Cancelled)), "{asked:?}");
+            assert_eq!(connection.ttc_seq_num, 0, "nothing was built");
+            Ok(())
+        })?;
+        assert!(requests.is_empty());
+        Ok(())
+    }
+
     /// The answer to a direct switch does not contain the time zone, and the
     /// server also accepts one to a named region, so the driver has to ask.
     #[test]
@@ -16424,9 +17784,11 @@ mod tests {
         };
         with_scripted_server(Vec::new(), async |_cx, connection| {
             let binds = [vec![BindValue::Cursor { cursor_id: 7 }]];
-            let result = connection.note_execute_response(&binds, {
+            let result = connection.note_execute_response(0, &binds, {
                 |capabilities| {
-                    capabilities.db_time_zone.offset_minutes()?;
+                    if capabilities.db_time_zone != DbTimeZone::NotConverted {
+                        capabilities.db_time_zone.offset_minutes()?;
+                    }
                     Ok(QueryResult {
                         out_values: vec![(0, cursor(7)), (1, cursor(9))],
                         ..QueryResult::default()
@@ -16528,12 +17890,13 @@ mod tests {
                 vec![(1, data_packet(&protocol, false)), (1, answer)],
                 async |cx, connection| {
                     let phase = AtomicU8::new(ConnectPhase::Accept as u8);
+                    connection.core.set_classic_framing(true);
                     connection.core.negotiate_classic(cx, 8192, &phase).await
                 },
             )?;
             assert_eq!(capabilities.db_time_zone, zone);
             assert_eq!(capabilities.charset_id, 873);
-            assert_eq!(requests[1], build_data_types_payload(asks)?);
+            assert_eq!(requests[1], build_data_types_payload(asks, false)?);
         }
         Ok(())
     }
@@ -16788,105 +18151,54 @@ mod tests {
         }
     }
 
+    /// An operation fails and the server says so with a MARKER of its own. After
+    /// a BREAK that would look like the reply, and the next statement would get
+    /// an answer of the pipeline. So a read timeout and a dropped future both
+    /// close the session.
     #[test]
-    fn pipeline_inactivity_timeout_breaks_and_drains_before_reuse() -> Result<()> {
-        // GH#14: an opt-in read-inactivity timeout must use the same
-        // BREAK→drain recovery as every other CallTimeout. Pipelining writes
-        // both the operation and end-pipeline packets before its first read, so
-        // this loopback refuses to answer until the client BREAKs the stranded
-        // response; only then will it accept a follow-up query on the same
-        // connection.
-        const TRAILING_CANCEL_ERROR: &[u8] = &[0x04, 0x01, 0x0d];
+    fn a_pipeline_given_up_before_its_end_closes_the_session() -> Result<()> {
         const TIMEOUT: Duration = Duration::from_millis(100);
-
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        let server = thread::spawn(move || -> std::io::Result<()> {
-            use std::io::Write as _;
-
-            let (mut socket, _) = listener.accept()?;
-            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-
-            for _ in 0..2 {
-                assert_eq!(
-                    read_one_wire_packet(&mut socket),
-                    TNS_PACKET_TYPE_DATA,
-                    "pipeline must send its operation and end-pipeline packets before reading"
-                );
-            }
-            assert_eq!(
-                read_marker_type(&mut socket),
-                TNS_MARKER_TYPE_BREAK,
-                "inactivity timeout must BREAK the stranded pipeline response"
-            );
-            socket.write_all(&data_packet(b"stranded pipeline response", true))?;
-            socket.write_all(&marker_packet(TNS_MARKER_TYPE_BREAK))?;
-            assert_eq!(
-                read_marker_type(&mut socket),
-                TNS_MARKER_TYPE_RESET,
-                "pipeline drain must complete the RESET handshake"
-            );
-            socket.write_all(&marker_packet(TNS_MARKER_TYPE_RESET))?;
-            socket.write_all(&data_packet(TRAILING_CANCEL_ERROR, true))?;
-
-            assert_eq!(
-                read_one_wire_packet(&mut socket),
-                TNS_PACKET_TYPE_DATA,
-                "only a cleanly recovered connection may issue the follow-up query"
-            );
-            socket.write_all(&data_packet(
-                &synthetic_pipeline_execute_response_payload(),
-                true,
-            ))?;
-            socket.flush()?;
-            Ok(())
-        });
-
-        let runtime = build_io_runtime()?;
-        runtime.block_on(async {
-            let cx = test_cx()?;
-            let stream = TcpStream::connect(addr).await?;
-            let (read, write) = transport::plain_split(stream);
-            let mut connection = loopback_connection(read, write);
-            connection.core.set_inactivity_timeout(Some(TIMEOUT));
-
-            let err = connection
-                .run_pipeline(&cx, &[PipelineRequest::Commit], false)
-                .await
-                .expect_err("silent pipeline response must hit the inactivity timeout");
-            assert!(
-                matches!(err, Error::CallTimeout(ms) if ms == 100),
-                "expected the configured inactivity timeout, got {err:?}"
-            );
-            assert_eq!(
-                connection.core.recovery.phase(),
-                SessionRecoveryPhase::Ready,
-                "CallTimeout must return only after BREAK-and-drain leaves the wire clean"
-            );
-
-            let reused = connection
-                .execute_raw(
-                    &cx,
-                    "select value from pipeline_timeout_reuse_fixture",
-                    2,
-                    &[],
-                    ExecuteOptions::default(),
-                    None,
-                )
-                .await?;
-            assert_eq!(
-                reused,
-                sequential_op_decode(&synthetic_pipeline_execute_response_payload()),
-                "the follow-up query must not consume a stranded pipeline response"
-            );
-            assert_eq!(
-                connection.core.recovery.phase(),
-                SessionRecoveryPhase::Ready
-            );
-            Ok::<_, Error>(())
-        })?;
-
-        server.join().expect("pipeline timeout server joins")?;
+        for dropped in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let server = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                for _ in 0..2 {
+                    assert_eq!(read_one_wire_packet(&mut socket), TNS_PACKET_TYPE_DATA);
+                }
+                socket.write_all(&marker_packet(TNS_MARKER_TYPE_BREAK))?;
+                let mut later = Vec::new();
+                socket.read_to_end(&mut later)?;
+                Ok(later)
+            });
+            build_io_runtime()?.block_on(async {
+                let cx = test_cx()?;
+                let stream = TcpStream::connect(addr).await?;
+                let (read, write) = transport::plain_split(stream);
+                let mut connection = loopback_connection(read, write);
+                let pipeline = [PipelineRequest::Commit];
+                if dropped {
+                    let run = Box::pin(connection.run_pipeline(&cx, &pipeline, false));
+                    let run = time::timeout(time::wall_now(), TIMEOUT, run).await;
+                    assert!(run.is_err(), "the server does not answer");
+                } else {
+                    connection.core.set_inactivity_timeout(Some(TIMEOUT));
+                    let error = connection
+                        .run_pipeline(&cx, &pipeline, false)
+                        .await
+                        .expect_err("the server does not answer");
+                    assert!(error.is_connection_lost(), "{error:?}");
+                    assert!(error.to_string().contains("pipeline"), "{error}");
+                }
+                assert!(connection.is_dead());
+                let next = execute_dml(&cx, &mut connection).await;
+                assert!(matches!(next, Err(Error::ConnectionClosed(_))), "{next:?}");
+                Ok::<_, Error>(())
+            })?;
+            let later = server.join().expect("server joins")?;
+            assert!(later.is_empty(), "nothing more may be sent: {later:02x?}");
+        }
         Ok(())
     }
 
@@ -17847,7 +19159,10 @@ mod tests {
         let key_der = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key)
             .expect("leaf.key must contain a private key");
 
-        let config = rustls::ServerConfig::builder()
+        let provider = std::sync::Arc::new(tls::ring_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("default TLS versions")
             .with_no_client_auth()
             .with_single_cert(chain, key_der)
             .expect("fixture server config");
@@ -19060,7 +20375,7 @@ mod tests {
 
         let protocol_payload = build_protocol_negotiation_payload()?;
         // The scripted protocol response announces nothing.
-        let data_types_payload = build_data_types_payload(false)?;
+        let data_types_payload = build_data_types_payload(false, false)?;
         let token_payload = build_auth_phase_two_token_payload_with_pop_and_proxy(
             USER,
             TOKEN,
@@ -19108,6 +20423,7 @@ mod tests {
             "classic_token_auth_write",
         );
 
+        core.set_classic_framing(true);
         let runtime = build_io_runtime()?;
         runtime.block_on(async {
             let cx = test_cx()?;
@@ -21521,7 +22837,10 @@ mod tests {
                 unregister_request,
                 "successful CQN unregister must follow directly without a spurious BREAK"
             );
-            socket.write_all(&data_packet(&[TNS_MSG_TYPE_END_OF_RESPONSE], true))?;
+            socket.write_all(&data_packet(
+                &[oracledb_protocol::thin::TNS_MSG_TYPE_STATUS, 0, 0],
+                true,
+            ))?;
             socket.flush()?;
 
             assert_eq!(
@@ -24107,12 +25426,12 @@ mod tests {
             let write: SharedWriteHalf =
                 Arc::new(AsyncMutex::with_name("classic_drain_test_write", write));
 
-            // classic = true: the drain completes on the terminal message.
+            // Classic framing: the drain completes on the terminal message.
             drain_break_response_recovery_with_limits(
                 &mut read,
                 &write,
                 ProtocolLimits::DEFAULT,
-                true,
+                Some(11), // 18c
             )
             .await
             .expect("classic drain must complete on the terminal message");

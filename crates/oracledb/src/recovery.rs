@@ -111,12 +111,16 @@ where
         .map_err(|_| Error::ConnectionClosed("recovery break thread panicked".to_string()))?
 }
 
-pub(crate) fn classify_recovery_result(
+/// What a drain read: the response the cancelled call was sending, if any, and
+/// the one the server ends the cancel with.
+pub(crate) type DrainedResponses = [Vec<u8>; 2];
+
+pub(crate) fn classify_recovery_result<T>(
     action: RecoveryWireAction,
-    result: Option<Result<()>>,
-) -> Result<()> {
+    result: Option<Result<T>>,
+) -> Result<T> {
     match result {
-        Some(Ok(())) => Ok(()),
+        Some(Ok(value)) => Ok(value),
         Some(Err(Error::ConnectionClosed(message))) => Err(Error::ConnectionClosed(message)),
         Some(Err(err)) => Err(Error::ConnectionClosed(format!(
             "{}: {err}",
@@ -134,8 +138,8 @@ pub(crate) fn run_recovery_without_current_cx<R, W>(
     action: RecoveryWireAction,
     recovery_timeout: Duration,
     limits: ProtocolLimits,
-    classic: bool,
-) -> Result<()>
+    classic: Option<u8>,
+) -> Result<DrainedResponses>
 where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + std::fmt::Debug + Send + Unpin + 'static,

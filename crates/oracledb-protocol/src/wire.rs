@@ -495,6 +495,8 @@ pub struct TtcReader<'a> {
     bytes: &'a [u8],
     pos: usize,
     limits: ProtocolLimits,
+    /// See [`TtcReader::next_message`].
+    response_ended: bool,
 }
 
 impl BoundedReader for TtcReader<'_> {
@@ -527,6 +529,7 @@ impl<'a> TtcReader<'a> {
             bytes,
             pos: 0,
             limits: ProtocolLimits::DEFAULT,
+            response_ended: false,
         }
     }
 
@@ -538,7 +541,58 @@ impl<'a> TtcReader<'a> {
             bytes,
             pos: 0,
             limits,
+            response_ended: false,
         })
+    }
+
+    /// Type of the next message of a response, or `None` after the last one.
+    ///
+    /// A response ends with one of four messages. If the bytes stop between two
+    /// messages before that, the rest is still to come: an incomplete response,
+    /// not a finished one. A loop over the messages of a response must use this
+    /// method, or the rest is read as the answer to the next request.
+    ///
+    /// A warning can be part of any response, such as ORA-28002 in that to a
+    /// login. It is skipped.
+    pub(crate) fn next_message(&mut self) -> Result<Option<u8>> {
+        use crate::thin::{
+            TNS_MSG_TYPE_END_OF_RESPONSE, TNS_MSG_TYPE_ERROR, TNS_MSG_TYPE_FLUSH_OUT_BINDS,
+            TNS_MSG_TYPE_STATUS, TNS_MSG_TYPE_WARNING,
+        };
+        let message_type = loop {
+            if self.remaining() == 0 {
+                return if self.response_ended {
+                    Ok(None)
+                } else {
+                    Err(ProtocolError::TtcDecode(crate::INCOMPLETE_RESPONSE))
+                };
+            }
+            let message_type = self.read_u8()?;
+            if message_type != TNS_MSG_TYPE_WARNING {
+                break message_type;
+            }
+            let number = self.read_ub2()?;
+            let text_length = self.read_ub2()?;
+            let _flags = self.read_ub2()?;
+            if number != 0 && text_length > 0 {
+                self.read_bytes()?;
+            }
+        };
+        if matches!(
+            message_type,
+            TNS_MSG_TYPE_STATUS
+                | TNS_MSG_TYPE_ERROR
+                | TNS_MSG_TYPE_FLUSH_OUT_BINDS
+                | TNS_MSG_TYPE_END_OF_RESPONSE
+        ) {
+            self.response_ended = true;
+        }
+        Ok((message_type != TNS_MSG_TYPE_END_OF_RESPONSE).then_some(message_type))
+    }
+
+    /// For the connect messages that are a response of their own.
+    pub(crate) fn set_response_ended(&mut self) {
+        self.response_ended = true;
     }
 
     pub fn limits(&self) -> ProtocolLimits {
@@ -561,14 +615,14 @@ impl<'a> TtcReader<'a> {
         self.bytes
             .get(self.pos)
             .copied()
-            .ok_or(ProtocolError::TtcDecode("missing u8"))
+            .ok_or(ProtocolError::TtcDecode(crate::MISSING_U8))
     }
 
     pub fn read_u8(&mut self) -> Result<u8> {
         let value = *self
             .bytes
             .get(self.pos)
-            .ok_or(ProtocolError::TtcDecode("missing u8"))?;
+            .ok_or(ProtocolError::TtcDecode(crate::MISSING_U8))?;
         self.pos += 1;
         Ok(value)
     }
@@ -613,7 +667,7 @@ impl<'a> TtcReader<'a> {
         let bytes = self
             .bytes
             .get(self.pos..end)
-            .ok_or(ProtocolError::TtcDecode("truncated TTC payload"))?;
+            .ok_or(ProtocolError::TtcDecode(crate::TRUNCATED_PAYLOAD))?;
         self.pos = end;
         Ok(bytes)
     }
@@ -852,6 +906,8 @@ impl<'a> TtcReader<'a> {
         }
     }
 
+    /// Reads a length and, unless it is zero, a field as [`Self::read_bytes`]
+    /// reads it, which has its own length.
     pub fn read_bytes_with_length(&mut self) -> Result<Option<Vec<u8>>> {
         let len =
             usize::try_from(self.read_ub4()?).map_err(|_| ProtocolError::InvalidPacketLength {
@@ -862,14 +918,7 @@ impl<'a> TtcReader<'a> {
         if len == 0 {
             return Ok(None);
         }
-        let value_start = self.pos;
-        match self.read_bytes() {
-            Ok(Some(bytes)) if bytes.len() == len => Ok(Some(bytes)),
-            Ok(_) | Err(_) => {
-                self.pos = value_start;
-                Ok(Some(self.read_raw(len)?.to_vec()))
-            }
-        }
+        self.read_bytes()
     }
 
     pub fn read_string_with_length(&mut self) -> Result<Option<String>> {
@@ -1291,16 +1340,26 @@ mod tests {
     }
 
     #[test]
-    fn bytes_with_length_accepts_direct_payload_bytes() {
-        let bytes = [1, 3, b'a', b'b', b'c'];
-        let mut reader = TtcReader::new(&bytes);
-        assert_eq!(
-            reader
-                .read_bytes_with_length()
-                .expect("bytes should decode"),
-            Some(b"abc".to_vec())
-        );
-        assert_eq!(reader.remaining(), 0);
+    fn text_with_length_is_incomplete_until_its_last_byte() {
+        // One byte short, the inner length and the text without its last byte
+        // are as long as the text. That must not be read as the text.
+        for text in ["Quantité".to_string(), "x".repeat(128), "x".repeat(300)] {
+            let mut writer = TtcWriter::new();
+            writer
+                .write_bytes_with_two_lengths(Some(text.as_bytes()))
+                .expect("text should encode");
+            let bytes = writer.into_bytes();
+            for end in 0..bytes.len() {
+                let error = TtcReader::new(&bytes[..end])
+                    .read_string_with_length()
+                    .expect_err("the text is not complete");
+                assert!(error.is_incomplete_response(), "{end}: {error}");
+            }
+            let mut reader = TtcReader::new(&bytes);
+            let read = reader.read_string_with_length().expect("complete text");
+            assert_eq!(read, Some(text));
+            assert_eq!(reader.remaining(), 0);
+        }
     }
 
     #[test]

@@ -10,8 +10,21 @@ pub(crate) fn encode_oracle_date(
     minute: u8,
     second: u8,
 ) -> Result<[u8; ORA_TYPE_SIZE_DATE as usize]> {
-    if !valid_oracle_date_year(year)
-        || !(1..=12).contains(&month)
+    if !valid_oracle_date_year(year) {
+        return Err(ProtocolError::TtcDecode("invalid DATE bind"));
+    }
+    encode_date_of_any_year(year, month, day, hour, minute, second)
+}
+
+fn encode_date_of_any_year(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> Result<[u8; ORA_TYPE_SIZE_DATE as usize]> {
+    if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
         || minute > 59
@@ -45,10 +58,17 @@ pub(crate) fn encode_oracle_timestamp(
     second: u8,
     nanosecond: u32,
 ) -> Result<Vec<u8>> {
+    let date = encode_oracle_date(year, month, day, hour, minute, second)?;
+    timestamp_from_date(date, nanosecond)
+}
+
+fn timestamp_from_date(
+    date: [u8; ORA_TYPE_SIZE_DATE as usize],
+    nanosecond: u32,
+) -> Result<Vec<u8>> {
     if nanosecond > 999_999_999 {
         return Err(ProtocolError::TtcDecode("invalid TIMESTAMP fraction"));
     }
-    let date = encode_oracle_date(year, month, day, hour, minute, second)?;
     if nanosecond == 0 {
         return Ok(date.to_vec());
     }
@@ -114,6 +134,13 @@ pub(crate) fn encode_oracle_timestamp_tz_with_offset(
 /// TIME ZONE` value use [`decode_timestamp_ltz_value`], because its fields are
 /// in the database time zone.
 pub fn decode_datetime_value(bytes: &[u8]) -> Result<QueryValue> {
+    decode_datetime_with_years(bytes, valid_oracle_date_year)
+}
+
+fn decode_datetime_with_years(
+    bytes: &[u8],
+    valid_year: impl Fn(i32) -> bool,
+) -> Result<QueryValue> {
     if !matches!(
         bytes.len(),
         len if len == ORA_TYPE_SIZE_DATE as usize
@@ -125,7 +152,7 @@ pub fn decode_datetime_value(bytes: &[u8]) -> Result<QueryValue> {
     let year = (i32::from(bytes[0]) - 100) * 100 + i32::from(bytes[1]) - 100;
     // Oracle has no year zero. Require the canonical century/year pair as well
     // as the representable civil year, so an aliased wire pair cannot sneak in.
-    if !valid_oracle_date_year(year)
+    if !valid_year(year)
         || i32::from(bytes[0]) != year / 100 + 100
         || i32::from(bytes[1]) != year % 100 + 100
     {
@@ -215,6 +242,10 @@ pub fn decode_datetime_value(bytes: &[u8]) -> Result<QueryValue> {
 ///
 /// The server sends the fields in the database time zone, so the zone of the
 /// connection the bytes came from is needed.
+///
+/// A value at the end of Oracle's year range (-4712 to 9999) can lie outside it
+/// in one of the two time zones. In a database west of UTC `9999-12-31 23:59:59`
+/// is in the year 10000 in UTC, and that is returned.
 pub fn decode_timestamp_ltz_value(bytes: &[u8], db_time_zone: DbTimeZone) -> Result<QueryValue> {
     let QueryValue::DateTime {
         year,
@@ -224,13 +255,13 @@ pub fn decode_timestamp_ltz_value(bytes: &[u8], db_time_zone: DbTimeZone) -> Res
         minute,
         second,
         nanosecond,
-    } = decode_datetime_value(bytes)?
+    } = decode_datetime_with_years(bytes, valid_ltz_year)?
     else {
         return Err(ProtocolError::TtcDecode(
             "invalid TIMESTAMP WITH LOCAL TIME ZONE length",
         ));
     };
-    let (year, month, day, hour, minute) = shift_oracle_minutes(
+    let (year, month, day, hour, minute) = shift_ltz_minutes(
         year,
         month,
         day,
@@ -275,7 +306,11 @@ pub(crate) fn encode_oracle_timestamp_ltz(
     nanosecond: u32,
     db_time_zone: DbTimeZone,
 ) -> Result<Vec<u8>> {
-    let (year, month, day, hour, minute) = shift_oracle_minutes(
+    if year == 0 {
+        return Err(ProtocolError::TtcDecode("invalid DATE year"));
+    }
+    let utc_year = year;
+    let (mut year, month, day, hour, minute) = shift_ltz_minutes(
         year,
         month,
         day,
@@ -283,7 +318,13 @@ pub(crate) fn encode_oracle_timestamp_ltz(
         minute,
         db_time_zone.offset_minutes()?,
     )?;
-    encode_oracle_timestamp(year, month, day, hour, minute, second, nanosecond)
+    if matches!(db_time_zone, DbTimeZone::FixedWithYearZero { .. })
+        && year.signum() != utc_year.signum()
+    {
+        year = 0;
+    }
+    let date = encode_date_of_any_year(year, month, day, hour, minute, second)?;
+    timestamp_from_date(date, nanosecond)
 }
 
 /// Encodes the fields of a [`BindValue::Timestamp`] for its Oracle type.
@@ -315,6 +356,30 @@ pub(crate) fn encode_timestamp_bind(
         ),
         _ => encode_oracle_timestamp(year, month, day, hour, minute, second, nanosecond),
     }
+}
+
+/// Years a `TIMESTAMP WITH LOCAL TIME ZONE` value can have in the database time
+/// zone or in UTC: one more at each end than Oracle's range. Servers before
+/// 23ai also store the hours between the years -1 and 1 in a year 0.
+fn valid_ltz_year(year: i32) -> bool {
+    valid_oracle_date_year(year) || matches!(year, -4713 | 0 | 10_000)
+}
+
+/// [`shift_oracle_minutes`] between the database time zone and UTC. In one of
+/// the two, the value is in Oracle's year range.
+fn shift_ltz_minutes(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    minutes: i32,
+) -> Result<(i32, u8, u8, u8, u8)> {
+    let shifted = shift_oracle_minutes(year, month, day, hour, minute, minutes)?;
+    if !valid_oracle_date_year(year) && !valid_oracle_date_year(shifted.0) {
+        return Err(ProtocolError::TtcDecode("invalid DATE year"));
+    }
+    Ok(shifted)
 }
 
 /// Moves a wall-clock time by less than a day, in Oracle's calendar: Julian up
@@ -1184,6 +1249,98 @@ mod tests {
         }
     }
 
+    /// `9999-12-31 23:59:59` is the usual "no end date". East of UTC the server
+    /// stores it in the year 10000.
+    #[test]
+    fn ltz_values_at_the_ends_of_the_year_range() {
+        for (offset, wire, utc) in [
+            (300, [200, 100, 1, 1, 5, 60, 60], (9999, 12, 31, 23, 59)),
+            (-210, [199, 199, 12, 31, 24, 60, 60], (10_000, 1, 1, 3, 29)),
+            (-210, [53, 87, 12, 31, 21, 31, 60], (-4712, 1, 1, 0, 0)),
+            (300, [53, 88, 1, 1, 1, 1, 60], (-4713, 12, 31, 19, 0)),
+            (300, [100, 101, 1, 1, 5, 60, 60], (-1, 12, 31, 23, 59)),
+            (-210, [100, 99, 12, 31, 21, 31, 60], (1, 1, 1, 0, 0)),
+        ] {
+            let (year, month, day, hour, minute) = utc;
+            assert_eq!(
+                decode_timestamp_ltz_value(&wire, fixed(offset)).expect("decode"),
+                QueryValue::DateTime {
+                    year,
+                    month,
+                    day,
+                    hour,
+                    minute,
+                    second: 59,
+                    nanosecond: 0,
+                },
+                "{offset}"
+            );
+            assert_eq!(
+                encode_oracle_timestamp_ltz(year, month, day, hour, minute, 59, 0, fixed(offset))
+                    .expect("encode"),
+                wire,
+                "{offset}"
+            );
+        }
+        // How 18c and 21c store the hours between the years -1 and 1.
+        for (offset, wire, (year, month, day, hour)) in [
+            (345, [100, 100, 1, 1, 6, 45, 60], (-1, 12, 31, 23)),
+            (-210, [100, 100, 12, 31, 22, 30, 60], (1, 1, 1, 0)),
+        ] {
+            let minute = 59;
+            assert_eq!(
+                decode_timestamp_ltz_value(&wire, fixed(offset)).expect("decode"),
+                QueryValue::DateTime {
+                    year,
+                    month,
+                    day,
+                    hour,
+                    minute,
+                    second: 59,
+                    nanosecond: 0,
+                }
+            );
+            let capabilities = |ttc_field_version| ClientCapabilities {
+                ttc_field_version,
+                db_time_zone: fixed(offset),
+                ..ClientCapabilities::default()
+            };
+            let encode = |capabilities: ClientCapabilities| {
+                let zone = capabilities.db_time_zone_for_writing();
+                encode_oracle_timestamp_ltz(year, month, day, hour, minute, 59, 0, zone)
+                    .expect("encode")
+            };
+            assert_eq!(encode(capabilities(16)), wire);
+            assert_ne!(encode(capabilities(24)), wire);
+        }
+        // Outside the range in both time zones, or no year at all.
+        for (offset, wire) in [
+            (0, [200, 100, 1, 1, 1, 1, 1]),
+            (300, [200, 100, 1, 1, 6, 1, 1]),
+            (300, [200, 100, 1, 2, 1, 1, 1]),
+            (-210, [200, 100, 1, 1, 1, 1, 1]),
+            (-210, [53, 87, 12, 31, 20, 1, 1]),
+            (0, [100, 100, 1, 1, 1, 1, 1]),
+            (300, [100, 100, 1, 2, 1, 1, 1]),
+            (-210, [100, 100, 0, 0, 21, 31, 1]),
+            (300, [200, 101, 1, 1, 1, 1, 1]),
+        ] {
+            assert!(
+                decode_timestamp_ltz_value(&wire, fixed(offset)).is_err(),
+                "{wire:?} at {offset}"
+            );
+        }
+        for (offset, year) in [(0, 10_000), (300, 10_000), (0, -4713), (0, 0), (300, 0)] {
+            assert!(
+                encode_oracle_timestamp_ltz(year, 1, 1, 12, 0, 0, 0, fixed(offset)).is_err(),
+                "{year} at {offset}"
+            );
+        }
+        // The other types stay within the range.
+        assert!(decode_datetime_value(&[200, 100, 1, 1, 1, 1, 1]).is_err());
+        assert!(encode_oracle_timestamp(10_000, 1, 1, 0, 0, 0, 0).is_err());
+    }
+
     #[test]
     fn dbtimezone_text_gives_the_same_zone_as_the_login() {
         let fixed = |offset_minutes| Some(DbTimeZone::Fixed { offset_minutes });
@@ -1195,6 +1352,10 @@ mod tests {
             ("-00:30", fixed(-30)),
             ("Mars/Base", Some(DbTimeZone::NamedRegion(None))),
             ("+05", None),
+            ("+5:30", None),
+            ("+5:+30", None),
+            ("+05:3x", None),
+            ("+05:30 ", None),
             ("+05:75", None),
             ("+99:00", None),
             ("", None),

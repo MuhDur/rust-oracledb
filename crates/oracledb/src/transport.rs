@@ -38,7 +38,7 @@ pub use cassette_seam::{
 #[cfg(all(test, feature = "cassette"))]
 pub(crate) use cassette_seam::{
     replay_split, replay_split_with_audit, scan_for_secret_fields, scrub_and_gate,
-    wrap_if_capturing,
+    wrap_if_capturing, ReplayAudit, ReplayAuditError,
 };
 
 /// A TLS stream shared between the read and write halves.
@@ -310,6 +310,7 @@ mod cassette_seam {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
     use std::time::Instant;
@@ -1352,10 +1353,14 @@ mod cassette_seam {
     ) -> Result<(OracleReadHalf, OracleWriteHalf, ReplayAudit), CassetteError> {
         let frames = cassette::decode_all(data)?;
         let mut reads: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut reads_after: VecDeque<usize> = VecDeque::new();
         let mut writes: VecDeque<Vec<u8>> = VecDeque::new();
         for frame in frames {
             match frame.direction {
-                Direction::ServerToClient => reads.push_back(frame.bytes),
+                Direction::ServerToClient => {
+                    reads.push_back(frame.bytes);
+                    reads_after.push_back(writes.len());
+                }
                 Direction::ClientToServer => writes.push_back(frame.bytes),
             }
         }
@@ -1366,9 +1371,12 @@ mod cassette_seam {
         };
         let audit = ReplayAudit::new(&reads, &audit_writes);
         let mismatch = Arc::new(Mutex::new(None));
+        let written = Arc::new(AtomicUsize::new(0));
         Ok((
             OracleReadHalf::Replay(ReplayRead {
                 pending: reads,
+                pending_after: reads_after,
+                written: Arc::clone(&written),
                 offset: 0,
                 audit: audit.clone(),
             }),
@@ -1377,6 +1385,7 @@ mod cassette_seam {
                 offset: 0,
                 index: 0,
                 mode: write_mode,
+                written,
                 mismatch,
                 audit: audit.clone(),
             }),
@@ -1446,6 +1455,11 @@ mod cassette_seam {
     pub struct ReplayRead {
         /// Recorded `S->C` transfers still to be served, oldest first.
         pending: VecDeque<Vec<u8>>,
+        /// For each of them, how many `C->S` transfers were recorded before it.
+        /// It arrives only after as many writes: a server does not answer a
+        /// request it has not received.
+        pending_after: VecDeque<usize>,
+        written: Arc<AtomicUsize>,
         /// Byte offset consumed within the front transfer.
         offset: usize,
         audit: ReplayAudit,
@@ -1456,12 +1470,14 @@ mod cassette_seam {
             // Skip any exhausted front transfers.
             while let Some(front) = self.pending.front() {
                 if self.offset >= front.len() {
-                    self.pending.pop_front();
-                    self.offset = 0;
-                    self.audit.note_read_frame_consumed();
+                    self.pop_front();
                 } else {
                     break;
                 }
+            }
+            let written = self.written.load(Ordering::Relaxed);
+            if self.pending_after.front().is_some_and(|&n| written < n) {
+                return Poll::Pending;
             }
             let Some(front) = self.pending.front() else {
                 // Cassette exhausted: report EOF (zero bytes filled), exactly as
@@ -1479,11 +1495,16 @@ mod cassette_seam {
                 .front()
                 .is_some_and(|front| self.offset >= front.len())
             {
-                self.pending.pop_front();
-                self.offset = 0;
-                self.audit.note_read_frame_consumed();
+                self.pop_front();
             }
             Poll::Ready(Ok(()))
+        }
+
+        fn pop_front(&mut self) {
+            self.pending.pop_front();
+            self.pending_after.pop_front();
+            self.offset = 0;
+            self.audit.note_read_frame_consumed();
         }
     }
 
@@ -1496,6 +1517,9 @@ mod cassette_seam {
         /// Index of the front expected transfer (for mismatch reporting).
         index: usize,
         mode: ReplayWriteMode,
+        /// Recorded transfers written so far. [`ReplayWriteMode::Ignore`] counts
+        /// each write as one.
+        written: Arc<AtomicUsize>,
         /// First mismatch seen, surfaced via [`ReplayWrite::take_mismatch`].
         mismatch: Arc<Mutex<Option<ReplayMismatch>>>,
         audit: ReplayAudit,
@@ -1504,6 +1528,7 @@ mod cassette_seam {
     impl ReplayWrite {
         pub(super) fn poll_write(&mut self, buf: &[u8]) -> Poll<io::Result<usize>> {
             if matches!(self.mode, ReplayWriteMode::Ignore) {
+                self.written.fetch_add(1, Ordering::Relaxed);
                 return Poll::Ready(Ok(buf.len()));
             }
             // Check mode: match `buf` against the recorded request bytes,
@@ -1544,6 +1569,7 @@ mod cassette_seam {
                     self.audit.note_write_frame_consumed();
                 }
             }
+            self.written.store(self.index, Ordering::Relaxed);
             Poll::Ready(Ok(buf.len()))
         }
 
@@ -1599,8 +1625,14 @@ mod cassette_seam {
             recorder.record(Direction::ServerToClient, &[0xDD]);
             let bytes = recorder.into_cassette_bytes();
 
-            let (mut read, _write) =
+            let (mut read, mut write) =
                 replay_split(&bytes, ReplayWriteMode::Ignore).expect("valid cassette");
+            // Nothing arrives before the recorded request.
+            assert!(read_n(&mut read, 4).is_empty());
+            let OracleWriteHalf::Replay(w) = &mut write else {
+                panic!("expected replay write half");
+            };
+            assert!(matches!(w.poll_write(&[0x10, 0x20]), Poll::Ready(Ok(2))));
             // Reads come back as the concatenated S->C stream, in order.
             let got = read_n(&mut read, 4);
             assert_eq!(got, vec![0xAA, 0xBB, 0xCC, 0xDD]);

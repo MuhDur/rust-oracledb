@@ -464,9 +464,7 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
         });
     let mut bit_vector: Option<Vec<u8>> = None;
     let mut out_bind_indexes: Vec<usize> = Vec::new();
-    let mut response_boundary_seen = false;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_DESCRIBE_INFO => {
@@ -545,7 +543,6 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
                 let call_status = reader.read_ub4()?;
                 let _seq = reader.read_ub2()?;
                 result.txn_in_progress = Some(call_status & TNS_EOCS_FLAGS_TXN_IN_PROGRESS != 0);
-                response_boundary_seen = true;
             }
             TNS_MSG_TYPE_IO_VECTOR => {
                 out_bind_indexes = parse_io_vector(&mut reader, bind_columns.len())?
@@ -553,10 +550,7 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
                     .filter(|index| !output_bind_indexes.contains(index))
                     .collect();
             }
-            TNS_MSG_TYPE_FLUSH_OUT_BINDS => {
-                response_boundary_seen = true;
-                break;
-            }
+            TNS_MSG_TYPE_FLUSH_OUT_BINDS => break,
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let updates = skip_server_side_piggyback(&mut reader)?;
                 if updates.txn_state.is_some() {
@@ -593,10 +587,6 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
                 }
                 result.implicit_resultsets = Some(resultsets);
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => {
-                response_boundary_seen = true;
-                break;
-            }
             // pipeline responses open with the token of the operation they
             // answer (messages/base.pyx:288-293); callers compare it against
             // the expected token (mismatch -> DPY-2052 at the driver layer)
@@ -605,7 +595,6 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
             }
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
-                response_boundary_seen = true;
                 // The end-of-call ERROR message (number 0 on success) carries
                 // the end-of-call status; sample the transaction-in-progress bit
                 // (reference protocol.pyx `_process_call_status`).
@@ -633,9 +622,7 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
             }
             _ => {
                 let position = reader.position().saturating_sub(1);
-                if let Some(message) =
-                    find_embedded_server_error(payload, capabilities.ttc_field_version, position)
-                {
+                if let Some(message) = find_embedded_server_error(payload, capabilities, position) {
                     return Err(ProtocolError::ServerError(message));
                 }
                 return Err(ProtocolError::UnknownMessageType {
@@ -644,12 +631,6 @@ fn parse_query_response_with_context_binds_options_lob_mode_and_limits(
                 });
             }
         }
-    }
-    if !response_boundary_seen {
-        // A classic DATA packet may end exactly between rows while its fetch
-        // response continues in the next packet. Ok must mean a response (or
-        // flush boundary), not merely a syntactically complete row prefix.
-        return Err(ProtocolError::TtcDecode("incomplete query response"));
     }
     Ok(result)
 }
@@ -729,16 +710,20 @@ pub(crate) fn parse_io_vector(reader: &mut TtcReader<'_>, bind_count: usize) -> 
 
 pub(crate) fn find_embedded_server_error(
     payload: &[u8],
-    ttc_field_version: u8,
+    capabilities: ClientCapabilities,
     position: usize,
 ) -> Option<String> {
+    if capabilities.db_time_zone == DbTimeZone::NotConverted {
+        // It does not tell where the response ends.
+        return None;
+    }
     let start = position.saturating_sub(64);
     for candidate in start..=position {
         if !matches!(payload.get(candidate).copied(), Some(TNS_MSG_TYPE_ERROR)) {
             continue;
         }
         let mut reader = TtcReader::new(payload.get(candidate + 1..)?);
-        let info = parse_server_error_info(&mut reader, ttc_field_version).ok()?;
+        let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version).ok()?;
         if info.number != 0 && info.message.starts_with("ORA-") {
             return Some(info.message);
         }
@@ -966,6 +951,7 @@ pub(crate) fn parse_out_bind_row_data(
                 let value = parse_column_value(reader, capabilities, metadata)?;
                 let actual_num_bytes = reader.read_sb4()?;
                 values.push(apply_out_bind_actual_num_bytes(
+                    capabilities,
                     metadata,
                     value,
                     actual_num_bytes,
@@ -982,6 +968,7 @@ pub(crate) fn parse_out_bind_row_data(
         result.out_values.push((
             *index,
             apply_out_bind_actual_num_bytes(
+                capabilities,
                 metadata,
                 value,
                 actual_num_bytes,
@@ -1017,6 +1004,7 @@ pub(crate) fn parse_returning_row_data(
             let value = parse_column_value(reader, capabilities, metadata)?;
             let actual_num_bytes = reader.read_sb4()?;
             values.push(apply_out_bind_actual_num_bytes(
+                capabilities,
                 metadata,
                 value,
                 actual_num_bytes,
@@ -1029,6 +1017,7 @@ pub(crate) fn parse_returning_row_data(
 }
 
 fn apply_out_bind_actual_num_bytes(
+    capabilities: ClientCapabilities,
     metadata: &ColumnMetadata,
     value: Option<QueryValue>,
     actual_num_bytes: i32,
@@ -1037,7 +1026,8 @@ fn apply_out_bind_actual_num_bytes(
     if actual_num_bytes < 0 && metadata.ora_type_num == ORA_TYPE_NUM_BOOLEAN {
         return Ok(None);
     }
-    if actual_num_bytes != 0 && value.is_some() {
+    let checked = capabilities.db_time_zone != DbTimeZone::NotConverted;
+    if checked && actual_num_bytes != 0 && value.is_some() {
         return Err(ProtocolError::TtcDecode(truncation_error));
     }
     Ok(value)
@@ -1052,6 +1042,42 @@ pub(crate) fn is_duplicate_column(bit_vector: Option<&[u8]>, column_num: usize) 
     bit_vector
         .get(byte_num)
         .is_some_and(|byte| byte & (1 << bit_num) == 0)
+}
+
+/// Reads past a value that decoding could refuse, for a parse with
+/// [`DbTimeZone::NotConverted`]. `false` means that nothing was read: values of
+/// the other types are only copied.
+fn skip_value(reader: &mut TtcReader<'_>, ora_type_num: u8) -> Result<bool> {
+    match ora_type_num {
+        ORA_TYPE_NUM_NUMBER
+        | ORA_TYPE_NUM_BINARY_INTEGER
+        | ORA_TYPE_NUM_BINARY_DOUBLE
+        | ORA_TYPE_NUM_BINARY_FLOAT
+        | ORA_TYPE_NUM_INTERVAL_DS
+        | ORA_TYPE_NUM_INTERVAL_YM
+        | ORA_TYPE_NUM_DATE
+        | ORA_TYPE_NUM_TIMESTAMP
+        | ORA_TYPE_NUM_TIMESTAMP_LTZ
+        | ORA_TYPE_NUM_TIMESTAMP_TZ => reader.skip_bytes_field()?,
+        ORA_TYPE_NUM_UROWID => {
+            if !matches!(reader.read_bytes_borrowed()?, BorrowedBytes::Null) {
+                reader.skip_bytes_field()?;
+            }
+        }
+        ORA_TYPE_NUM_VECTOR | ORA_TYPE_NUM_JSON => {
+            let num_bytes = reader.read_ub4()?;
+            reader.limits().check_response_bytes(num_bytes as usize)?;
+            if num_bytes != 0 {
+                reader.read_ub8()?; // size
+                reader.read_ub4()?; // chunk size
+                if !matches!(reader.read_bytes_borrowed()?, BorrowedBytes::Null) {
+                    reader.skip_bytes_field()?; // LOB locator
+                }
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 pub(crate) fn parse_column_value(
@@ -1078,6 +1104,11 @@ fn parse_column_value_with_lob_mode(
             metadata.ora_type_num,
             ORA_TYPE_NUM_LONG | ORA_TYPE_NUM_LONG_RAW | ORA_TYPE_NUM_UROWID
         )
+    {
+        return Ok(None);
+    }
+    if capabilities.db_time_zone == DbTimeZone::NotConverted
+        && skip_value(reader, metadata.ora_type_num)?
     {
         return Ok(None);
     }
@@ -1222,6 +1253,11 @@ fn parse_column_slot<'buf>(
             metadata.ora_type_num,
             ORA_TYPE_NUM_LONG | ORA_TYPE_NUM_LONG_RAW | ORA_TYPE_NUM_UROWID
         )
+    {
+        return Ok(ColumnSlot::Null);
+    }
+    if capabilities.db_time_zone == DbTimeZone::NotConverted
+        && skip_value(reader, metadata.ora_type_num)?
     {
         return Ok(ColumnSlot::Null);
     }
@@ -1724,12 +1760,10 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
     let mut row_bit_vectors: Vec<Option<Vec<u8>>> = Vec::new();
     let mut any_bit_vector = false;
     let mut pending_bit_vector: Option<Vec<u8>> = None;
-    let mut response_boundary_seen = false;
     // The fetch path always consumes LONG/LONG RAW status trailers.
     let fetch_long_status = true;
 
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_DESCRIBE_INFO => {
@@ -1773,16 +1807,12 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
             TNS_MSG_TYPE_STATUS => {
                 let _call_status = reader.read_ub4()?;
                 let _seq = reader.read_ub2()?;
-                response_boundary_seen = true;
             }
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let updates = skip_server_side_piggyback(&mut reader)?;
                 container_db_id = updates.container_db_id.or(container_db_id);
             }
-            TNS_MSG_TYPE_FLUSH_OUT_BINDS | TNS_MSG_TYPE_END_OF_RESPONSE => {
-                response_boundary_seen = true;
-                break;
-            }
+            TNS_MSG_TYPE_FLUSH_OUT_BINDS => break,
             TNS_MSG_TYPE_TOKEN => {
                 let _token = reader.read_ub8()?;
             }
@@ -1806,7 +1836,6 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
             }
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
-                response_boundary_seen = true;
                 if info.cursor_id != 0 {
                     cursor_id = u32::from(info.cursor_id);
                 }
@@ -1821,9 +1850,7 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
             }
             _ => {
                 let position = reader.position().saturating_sub(1);
-                if let Some(message) =
-                    find_embedded_server_error(payload, capabilities.ttc_field_version, position)
-                {
+                if let Some(message) = find_embedded_server_error(payload, capabilities, position) {
                     return Err(ProtocolError::ServerError(message));
                 }
                 return Err(ProtocolError::UnknownMessageType {
@@ -1834,9 +1861,6 @@ fn parse_query_response_borrowed_with_lob_mode_and_limits(
         }
     }
 
-    if !response_boundary_seen {
-        return Err(ProtocolError::TtcDecode("incomplete query response"));
-    }
     // If the batch never used duplicate-column compression, drop the per-row
     // bit-vector vector so iteration takes the zero-copy fast path (no owned
     // previous-row snapshotting).
@@ -2016,10 +2040,13 @@ pub(crate) fn parse_urowid_value(reader: &mut TtcReader<'_>) -> Result<Option<St
     let Some(bytes) = reader.read_bytes()? else {
         return Ok(None);
     };
-    if bytes.len() < 13 {
+    // A logical row ID, as index-organized tables have them, contains the
+    // primary key and can be shorter than a physical one.
+    let physical = bytes.first() == Some(&1);
+    if bytes.is_empty() || (physical && bytes.len() < 13) {
         return Err(ProtocolError::TtcDecode("encoded UROWID too short"));
     }
-    if bytes[0] == 1 {
+    if physical {
         let rba = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
         let partition_id = u16::from_be_bytes([bytes[5], bytes[6]]);
         let block_num = u32::from_be_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]);
@@ -3858,6 +3885,120 @@ mod mutation_decode_tests {
         assert_eq!(params.query_id, Some(0x1122_3344_aabb_ccdd));
         assert_eq!(params.row_counts, Some(vec![2, 0, 5]));
         assert_eq!(reader.remaining(), 0);
+    }
+}
+
+#[cfg(test)]
+mod framing_parse_tests {
+    use super::*;
+
+    /// One value of each type that decoding refuses, or that has another length
+    /// than the obvious one, followed by a byte that belongs to the next value.
+    fn values() -> Vec<(u8, Vec<u8>)> {
+        let prefetched = |image: &[u8]| {
+            let mut writer = TtcWriter::new();
+            writer.write_ub4(1);
+            writer.write_ub8(image.len() as u64);
+            writer.write_ub4(8060);
+            writer.write_u8(image.len() as u8);
+            writer.write_raw(image);
+            writer.write_raw(&[2, 7, 7]); // locator
+            writer.into_bytes()
+        };
+        let long_number = [&[22][..], &[0xc1; 22]].concat();
+        vec![
+            (ORA_TYPE_NUM_NUMBER, long_number.clone()),
+            (ORA_TYPE_NUM_BINARY_INTEGER, long_number),
+            (ORA_TYPE_NUM_BINARY_DOUBLE, vec![2, 1, 1]),
+            (ORA_TYPE_NUM_BINARY_FLOAT, vec![2, 1, 1]),
+            (ORA_TYPE_NUM_INTERVAL_DS, vec![1, 1]),
+            (ORA_TYPE_NUM_INTERVAL_YM, vec![1, 1]),
+            (ORA_TYPE_NUM_DATE, vec![7, 100, 100, 0, 0, 1, 1, 1]),
+            (ORA_TYPE_NUM_TIMESTAMP, vec![1, 1]),
+            (ORA_TYPE_NUM_TIMESTAMP_TZ, vec![1, 1]),
+            (ORA_TYPE_NUM_TIMESTAMP_LTZ, vec![1, 1]),
+            (ORA_TYPE_NUM_UROWID, vec![1, 3, 3, 1, 1, 1]),
+            (ORA_TYPE_NUM_VECTOR, prefetched(&[1, 2, 3])),
+            (ORA_TYPE_NUM_JSON, prefetched(&[1, 2, 3])),
+        ]
+    }
+
+    #[test]
+    fn a_framing_parse_reads_past_values_it_could_not_decode() {
+        let framing = ClientCapabilities {
+            db_time_zone: DbTimeZone::NotConverted,
+            ..ClientCapabilities::default()
+        };
+        for (ora_type_num, mut bytes) in values() {
+            bytes.push(0x7f);
+            let metadata = ColumnMetadata::new("V", ora_type_num).with_buffer_size(100);
+            let owned = |capabilities| {
+                let mut reader = TtcReader::new(&bytes);
+                let value = parse_column_value(&mut reader, capabilities, &metadata);
+                (value, reader.remaining())
+            };
+            let borrowed = |capabilities| {
+                let mut reader = TtcReader::new(&bytes);
+                let slot = parse_column_slot(
+                    &mut reader,
+                    capabilities,
+                    &metadata,
+                    &mut String::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    LobDecodeMode::DefineMetadata,
+                );
+                (slot.map(|_| ()), reader.remaining())
+            };
+            for error in [
+                owned(ClientCapabilities::default()).0.expect_err("owned"),
+                borrowed(ClientCapabilities::default())
+                    .0
+                    .expect_err("borrowed"),
+            ] {
+                // Waiting for more bytes would not help.
+                assert!(!error.is_incomplete_response(), "{ora_type_num}: {error}");
+            }
+            let (value, remaining) = owned(framing);
+            assert_eq!(value.expect("owned framing"), None, "{ora_type_num}");
+            assert_eq!(remaining, 1, "{ora_type_num}");
+            let (slot, remaining) = borrowed(framing);
+            slot.expect("borrowed framing");
+            assert_eq!(remaining, 1, "{ora_type_num}");
+        }
+    }
+
+    #[test]
+    fn a_value_cut_off_anywhere_is_incomplete() {
+        let framing = ClientCapabilities {
+            db_time_zone: DbTimeZone::NotConverted,
+            ..ClientCapabilities::default()
+        };
+        for (ora_type_num, bytes) in values() {
+            let metadata = ColumnMetadata::new("V", ora_type_num).with_buffer_size(100);
+            for end in 0..bytes.len() {
+                let mut reader = TtcReader::new(&bytes[..end]);
+                let error = parse_column_value(&mut reader, framing, &metadata).expect_err("cut");
+                assert!(error.is_incomplete_response(), "{ora_type_num}: {error}");
+            }
+        }
+    }
+
+    /// The row ID of an index-organized table contains the primary key, here
+    /// the number 1.
+    #[test]
+    fn logical_row_ids_can_be_short() {
+        let row_id = |bytes: &[u8]| {
+            let mut encoded = vec![1, 1, bytes.len() as u8];
+            encoded.extend(bytes);
+            parse_urowid_value(&mut TtcReader::new(&encoded))
+        };
+        let logical = row_id(&[2, 4, 1, 0, 0x6b, 0x22, 2, 0xc1, 2, 0xfe]).expect("logical");
+        assert_eq!(logical.as_deref(), Some("*BAEAayICwQL+"));
+        for physical in [&[1, 0, 0][..], &[1; 12]] {
+            row_id(physical).expect_err("a physical row ID has 13 bytes");
+        }
+        row_id(&[1; 13]).expect("physical");
     }
 }
 

@@ -83,6 +83,7 @@ reason code in its JSON artifact.
 | live_error_classification | ✓ | ✓ | ✓ |
 | live_edition | ✓ | ✓ | ✓ |
 | live_statement_cache | ✓ | ✓ | ✓ |
+| live_response_boundaries | ✓ | ✓ | ✓ |
 | live_transport_failover | ✓ | ✓ | ✓ |
 | pipeline_live | gate¹ | ✓ | ✓ |
 | live_dpl_arrow | ✓² | ✓² | ✓ |

@@ -21,9 +21,8 @@ use crate::thin::{
     ORA_TYPE_NUM_BINARY_INTEGER, ORA_TYPE_NUM_BLOB, ORA_TYPE_NUM_BOOLEAN, ORA_TYPE_NUM_CHAR,
     ORA_TYPE_NUM_CLOB, ORA_TYPE_NUM_DATE, ORA_TYPE_NUM_LONG, ORA_TYPE_NUM_LONG_RAW,
     ORA_TYPE_NUM_NUMBER, ORA_TYPE_NUM_RAW, ORA_TYPE_NUM_TIMESTAMP, ORA_TYPE_NUM_TIMESTAMP_LTZ,
-    ORA_TYPE_NUM_TIMESTAMP_TZ, ORA_TYPE_NUM_VARCHAR, TNS_MSG_TYPE_END_OF_RESPONSE,
-    TNS_MSG_TYPE_ERROR, TNS_MSG_TYPE_PARAMETER, TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK,
-    TNS_MSG_TYPE_STATUS,
+    ORA_TYPE_NUM_TIMESTAMP_TZ, ORA_TYPE_NUM_VARCHAR, TNS_MSG_TYPE_ERROR, TNS_MSG_TYPE_PARAMETER,
+    TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK, TNS_MSG_TYPE_STATUS,
 };
 use crate::wire::{BoundedReader, ProtocolLimits, TtcReader, TtcWriter};
 use crate::{ProtocolError, Result};
@@ -171,8 +170,7 @@ pub fn parse_direct_path_prepare_response_with_limits(
 ) -> Result<DirectPathPrepareResult> {
     let mut reader = TtcReader::with_limits(payload, limits)?;
     let mut result: Option<DirectPathPrepareResult> = None;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_PARAMETER => {
@@ -185,7 +183,6 @@ pub fn parse_direct_path_prepare_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number != 0 {
@@ -322,8 +319,7 @@ pub fn parse_direct_path_simple_response_with_limits(
     limits: ProtocolLimits,
 ) -> Result<()> {
     let mut reader = TtcReader::with_limits(payload, limits)?;
-    while reader.remaining() > 0 {
-        let message_type = reader.read_u8()?;
+    while let Some(message_type) = reader.next_message()? {
         match message_type {
             0 => {}
             TNS_MSG_TYPE_PARAMETER => {
@@ -339,7 +335,6 @@ pub fn parse_direct_path_simple_response_with_limits(
             TNS_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 let _ = skip_server_side_piggyback(&mut reader)?;
             }
-            TNS_MSG_TYPE_END_OF_RESPONSE => break,
             TNS_MSG_TYPE_ERROR => {
                 let info = parse_server_error_info(&mut reader, capabilities.ttc_field_version)?;
                 if info.number != 0 {
@@ -989,6 +984,16 @@ mod tests {
             ),
             "got {err:?}"
         );
+    }
+
+    /// Before 23ai the first packet can end before the parameters.
+    #[test]
+    fn a_prepare_response_without_parameters_is_incomplete_until_it_ends() {
+        for (response, incomplete) in [(&[][..], true), (&[TNS_MSG_TYPE_STATUS, 0, 0], false)] {
+            let error = parse_direct_path_prepare_response(response, ClientCapabilities::default())
+                .expect_err("no parameters");
+            assert_eq!(error.is_incomplete_response(), incomplete, "{error}");
+        }
     }
 
     #[test]

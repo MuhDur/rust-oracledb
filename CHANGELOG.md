@@ -1,19 +1,23 @@
 # Changelog
 
-All notable changes to the `oracledb` workspace are documented here. The format
+All notable changes to `oraclemcp-driver-cx` (called `oracledb` until 0.9.1) are
+documented here. The format
 is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows the SemVer contract described in
 [`docs/adr/0002-semver-contract.md`](docs/adr/0002-semver-contract.md).
 
-Scope window: canonical published release entries from 0.3.0 through 0.8.4.
-The 0.7.4–0.8.2 spine was
-reconstructed from git tags, GitHub Releases, tag ranges, release-matrix
-artifacts, and the checked-in API/provenance ledgers.
+The entries start with 0.3.0. Those for 0.7.4 to 0.8.2 were written afterwards from
+the git tags and GitHub releases.
 
 ## Version Timeline
 
 | Version | Released | Release role |
 | --- | --- | --- |
+| [0.10.0](https://github.com/MuhDur/rust-oracledb/releases/tag/v0.10.0) | 2026-12-27 | Fixes wrong rows on 21c, local time zones and lost or stuck sessions; builds with stable Rust |
+| [0.9.3](https://crates.io/crates/oraclemcp-driver-cx/0.9.3) | 2026-08-06 | README only, no code change; crates.io only |
+| [0.9.2](https://github.com/MuhDur/rust-oracledb/releases/tag/v0.9.2) | 2026-07-30 | Renamed from `oracledb` to `oraclemcp-driver-cx` |
+| [0.9.1](https://github.com/MuhDur/rust-oracledb/releases/tag/v0.9.1) | 2026-07-22 | Untrusted certificates fail at once; no silent change of time zone offsets |
+| [0.9.0](https://github.com/MuhDur/rust-oracledb/releases/tag/v0.9.0) | 2026-07-21 | Proxy user names in brackets, access tokens with a signing key, stricter TLS setup |
 | [0.8.4](https://github.com/MuhDur/rust-oracledb/releases/tag/v0.8.4) | 2026-07-17 | Autonomous Database / IAM release with TCPS, wallet, and cancellation hardening |
 | [0.8.3](https://github.com/MuhDur/rust-oracledb/releases/tag/v0.8.3) | 2026-07-14 | Arrow interoperability, endpoint APIs, and recovery hardening |
 | [0.8.2](https://github.com/MuhDur/rust-oracledb/releases/tag/v0.8.2) | 2026-07-08 | K10 owned-row stream, timer correction, and quality campaigns |
@@ -29,11 +33,27 @@ artifacts, and the checked-in API/provenance ledgers.
 - [0.8.2 runtime timer correction](https://github.com/MuhDur/rust-oracledb/commit/9059165a34b43921f44d56c6a2c12009f2fb23db)
 - [0.8.2 K10 owning row stream](https://github.com/MuhDur/rust-oracledb/commit/06244bfa4c8aab2efb62bfdbd8793dc1e089bd02)
 
-## [0.10.0]
-
-Status: unreleased.
+## [0.10.0] - 2026-12-27
 
 - The driver, protocol and derive crates share version `0.10.0`.
+
+### Before you upgrade
+
+- **Check your `TIMESTAMP WITH LOCAL TIME ZONE` data** if the database time zone
+  (`SELECT DBTIMEZONE FROM dual`) is not UTC. All versions up to 0.9.3 read and wrote
+  these values wrong by that offset. The new version reads them correctly, so values
+  that an old version wrote now look shifted.
+- **Hand back every cursor from `execute_raw`** with `release_cursor` or
+  `close_cursor`. Otherwise you get ORA-01000 after a while. The query, execute,
+  stream and Arrow functions do this themselves.
+- **Connect strings with `SOURCE_ROUTE=ON` or `HTTPS_PROXY` are refused.** Ignoring them
+  would connect somewhere else.
+- **A server addressed by its IP needs that IP in its certificate.** A DNS name in the
+  certificate is no longer enough.
+- If you use the protocol crate directly, several functions and structs have changed.
+  See "Changed".
+
+The driver now also builds with stable Rust on Linux and macOS.
 
 ### Added
 
@@ -59,6 +79,12 @@ Status: unreleased.
   reads the text of the SQL function `DBTIMEZONE`. `QueryResult`,
   `BorrowedFetchResult` and `ServerErrorDetails` have a new field
   `container_db_id` for the container the server reports after a move.
+- `Connection::try_into_row_stream` starts an owned row stream like
+  `into_row_stream`, but its error (`RowStreamStartError`) also gives the
+  connection back. A statement the server refuses, or a value the driver
+  refuses on the first page, no longer costs the session.
+- `Error::CursorFailed` for a cursor used again after a server error, and
+  `RecordBatchFetch::close` to end a batch fetch early.
 - The protocol crate's O5LOGON code takes its primitives from a
   `crypto::Provider` (`generate_verifier_with`, `verify_server_response_with`,
   `encrypt_change_password_pair_with`), so a caller can supply them, for
@@ -92,7 +118,27 @@ Status: unreleased.
   `with_db_time_zone`. Code that decodes the raw payloads of `run_pipeline`
   must pass `Connection::db_time_zone()` in its `ClientCapabilities`.
   `build_data_types_payload` takes whether to ask for the time zone; ask only
-  if `AuthResponse::announces_db_time_zone` is set.
+  if `AuthResponse::announces_db_time_zone` is set. It also takes whether the
+  server has the end-of-response protocol (`AcceptInfo`). For a fast-auth
+  payload, `clear_end_of_response_capability` does the same.
+  `TtcReader::read_bytes_with_length` no longer accepts the direct form, a value
+  that follows its first length at once. The value must bring its own length, as
+  Oracle servers send it.
+- **A cursor from `execute_raw` must be handed back** with `release_cursor` or
+  `close_cursor`, also after an error. The driver no longer closes it while
+  the caller can still use its number. Code that never did so could run any
+  number of different statements, because the statement cache closed old
+  cursors; it now gets ORA-01000 at the server's `OPEN_CURSORS` limit, as it
+  already did when repeating one statement. The same goes for each result of
+  `run_pipeline_decoded` and each `cursor_id` in the payloads of
+  `run_pipeline`. The query, execute, stream and Arrow functions hand their
+  cursors back themselves.
+
+  ```rust
+  let rows = conn.execute_raw(cx, sql, 100, &[], options, None).await?.rows; // before
+  let result = conn.execute_raw(cx, sql, 100, &[], options, None).await?; // now
+  conn.release_cursor(result.cursor_id); // after the last fetch
+  ```
 - Dependency updates for upstream security fixes: `rustls` 0.23.46,
   `rustls-webpki` 0.103.16 and `ctutils` 0.4.4.
 - PEM wallets, OS root bundles and the IAM token key are parsed with the
@@ -102,6 +148,54 @@ Status: unreleased.
 
 ### Fixed
 
+- **On Oracle 21c a statement could return the rows of the one before it.** No
+  error is raised, and the connection stays shifted by one answer until it is
+  closed. **Versions 0.6.0 to 0.9.x are affected; please upgrade.** The driver
+  told every server that it understands the end-of-response protocol of 23ai.
+  21c then ends each answer with an extra byte, which the driver did not expect.
+  When an answer filled its packets exactly, that byte came in a packet of its
+  own and was taken as the next answer. You can recognise it by a query that
+  returns no rows although it must, after which each statement returns what the
+  previous one should have. It depends on the length of an answer only, so the
+  same statement with the same data always triggers it. Oracle 18c and 23ai do not send that byte;
+  19c was not tested. The driver now claims the protocol only to servers that
+  announce it, as python-oracledb does. If a server sends anything else that no
+  request asked for, the connection is closed with `Error::ConnectionClosed`
+  instead of using it as an answer. Notices of the server are not an answer and
+  are skipped, see below.
+- **On Oracle 23ai a statement after a given-up pipeline could get an answer of
+  that pipeline**, without an error. It happened when an operation of the
+  pipeline failed and the pipeline was cut off by a timeout, a cancellation or
+  by dropping its future. **Versions up to 0.9.x are affected.** The server's sign
+  that an operation failed looks like its reply to the driver's break. A pipeline
+  that is given up before its end now closes the session: a read timeout or a
+  cancellation returns `Error::ConnectionClosed` instead of `CallTimeout` or
+  `Cancelled`, and so does every later request. Reconnect after it.
+- A notice of the server (a CONTROL packet), which it sends for example when a
+  service is drained for maintenance, failed the running call with an
+  "unexpected packet" error. Such notices are now skipped, as python-oracledb
+  does. Versions up to 0.9.x are affected.
+- On Oracle 23ai an array DML with batch errors failed with "TTC decode failed"
+  and lost the session for certain numbers of failing rows, for example 864,
+  874, 1120 or 1376. The driver took a byte in the middle of the answer for its
+  end. Versions up to 0.9.x are affected.
+- On servers before 23ai, LOB, queue, distributed and sessionless transaction,
+  direct path and subscription calls took an answer for complete when its first
+  packet ended between two messages. A LOB read then returned no data and the
+  length of the read before it. All response parsers now share one check.
+- On Oracle 18c, a statement that changed 19 rows, or 275, 531 and so on, hung
+  until its timeout and lost the connection. The driver mistook the row count
+  for a request of the server.
+- An Oracle error in the middle of a large answer, such as ORA-01476 in a later
+  row, was reported as "TTC decode failed" or "unknown TTC message type".
+  Before 23ai the connection was lost as well. The error is now returned and the
+  connection stays usable.
+- A user whose password expires soon (ORA-28002, ORA-28098) can log in. The
+  driver did not know the warning in the server's answer and failed with
+  "unknown TTC message type 15". It does not report the warning yet.
+- A `COMMIT` in a pipeline that the server refuses, for example because of a
+  deferred constraint, now gives an error in `run_pipeline_decoded`. It used to
+  look successful.
 - `TIMESTAMP WITH LOCAL TIME ZONE` values were wrong whenever the database
   time zone (`DBTIMEZONE`) is not UTC. **All releases up to and including
   0.9.3 are affected**: a value read was off by the database offset, and a
@@ -123,9 +217,49 @@ Status: unreleased.
 - Such values fail with `ProtocolError::UnknownDbTimeZone` when the server
   does not report its time zone, and after PL/SQL or a function in a query
   moved the session to another container: that container can have another time
-  zone, so open a new connection to it. After a direct `ALTER SESSION SET
-  CONTAINER` the driver asks for the new time zone itself, with one more round
-  trip. `run_pipeline` and `run_pipeline_decoded` cannot do that.
+  zone. After a direct `ALTER SESSION SET CONTAINER` the driver asks for the
+  new time zone itself, with one more round trip. `run_pipeline` and
+  `run_pipeline_decoded` cannot do that.
+- `TIMESTAMP WITH LOCAL TIME ZONE` values near the ends of Oracle's year range
+  and near year 1 can be in another year in the database time zone. In a
+  database east of UTC, `9999-12-31 23:59:59` UTC is stored in the year 10000.
+  Such values are now read and written correctly. In a database west of UTC the
+  UTC year can be 10000.
+- On servers without the end-of-response marker (before 23ai), a value the
+  driver could not decode made the call wait forever. Ordinary data was enough:
+  a short row ID of an index-organized table, or a `RETURNING` value larger
+  than its buffer. The same was true of `NUMBER`, `BINARY_FLOAT`,
+  `BINARY_DOUBLE`, `DATE`, `TIMESTAMP` and `INTERVAL` values the driver cannot
+  read. The call now returns the error, and the session stays usable. A response
+  that cannot be read for another reason ends the call and the session.
+- Short row IDs of index-organized tables are read. They used to fail with
+  "encoded UROWID too short".
+- When a `RETURNING` value does not fit into its buffer, or a returned value
+  cannot be decoded, the statement is done nevertheless.
+  `transaction_in_progress()` now says so.
+- **A cursor could return the rows of another statement.** After a server error
+  on a later page, such as ORA-01476, the driver closed the cursor, and the
+  server gave its number to the next statement. A further fetch with the old
+  number returned that statement's rows, which were then missing there. The
+  same happened when the statement cache dropped a cursor that was still being
+  read, and when a statement run with `cache_statement` off shared a cached
+  cursor. **Released versions are affected**, including the Python shim. A
+  cursor now stays open until its owner hands it back, and one that failed
+  returns `Error::CursorFailed`.
+- Cursors of statements run with `cache_statement` off, of
+  `describe_object_type`, of Arrow batch fetches, also those dropped early, and
+  of pipeline operations handed back with `release_cursor` are closed. They used
+  to add up to ORA-01000.
+- An execute that runs into its timeout or is cancelled no longer leaves its
+  cursor open. A session that was used on ended in ORA-01000 after 300 of them.
+  Cursors still stay open in these cases, until the session ends:
+  REF CURSORs returned through array binds; a timeout in a
+  request that the driver sends after the execute itself, to fetch LOB columns
+  or to ask for the time zone; and a timeout in the middle of an answer when the
+  server's last error does not name the cursor.
+- The documentation of `fetch_cursor` said that it takes care of the cursor. A
+  REF CURSOR from PL/SQL, an OUT value or an implicit result, stays open until
+  its `cursor_id` is passed to `close_cursor`.
 - An execute or scroll request that cannot be built, for example because of
   a bind value or a limit, no longer loses the cursors waiting to be closed
   or a pending sessionless transaction start or suspend. Repeated often
@@ -158,8 +292,17 @@ Status: unreleased.
   `USE_SNI=ON`.
 - Operation tracing spans are entered only while their future is being
   polled.
-- Wallet reads now refuse symlinks and non-regular files before reading, and
-  open FIFOs without blocking.
+- Wallet reads now refuse anything but regular files before reading, and open
+  FIFOs without blocking. Symlinks are followed, because Kubernetes and Docker
+  mount secrets that way.
+
+### Known issues
+
+- `Query::scrollable()` with `Rows::scroll` fails with ORA-24389.
+- Nested cursors stay open as long as their parent statement is in the statement
+  cache.
+- On Oracle 21c and 23ai a call timeout while waiting for a row lock closes the
+  session instead of keeping it usable.
 
 ## [0.9.3] - 2026-08-06
 

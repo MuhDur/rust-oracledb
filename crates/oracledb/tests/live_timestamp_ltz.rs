@@ -286,7 +286,41 @@ async fn tear_down(conn: &mut Connection, cx: &Cx) {
     }
 }
 
+/// Values at the end of Oracle's year range and around the missing year 0, which
+/// are in another year in the database time zone. The driver has to read what
+/// the server stored, and the server what the driver wrote.
+async fn check_range_ends(conn: &mut Connection, cx: &Cx) {
+    // With other session time zones the server miscalculates some literals.
+    ok(conn, cx, "alter session set time_zone = '+00:00'", &[]).await;
+    let sql = "select v, dump(v), to_char(v, 'SYYYY-MM-DD HH24:MI:SS'), \
+               to_char(cast(v as timestamp), 'SYYYY-MM-DD HH24:MI:SS') from ltz_live where id = 900";
+    for (literal, utc) in [
+        ("9999-12-31 23:59:59", (9999, 12, 31, 23, 59, 59, 0)),
+        ("9999-12-30 12:00:00", (9999, 12, 30, 12, 0, 0, 0)),
+        ("-4712-01-02 00:00:00", (-4712, 1, 2, 0, 0, 0, 0)),
+        ("0001-01-01 00:00:00", (1, 1, 1, 0, 0, 0, 0)),
+        ("-0001-12-31 23:59:59", (-1, 12, 31, 23, 59, 59, 0)),
+    ] {
+        ok(conn, cx, "delete from ltz_live where id = 900", &[]).await;
+        let insert = format!("insert into ltz_live values (900, timestamp '{literal} +00:00')");
+        ok(conn, cx, &insert, &[]).await;
+        let stored = ok(conn, cx, sql, &[]).await.rows;
+        println!("  {literal} stored {:?}", stored[0]);
+        assert_eq!(stored[0][0], value(utc), "{literal}");
+
+        ok(conn, cx, "update ltz_live set v = null where id = 900", &[]).await;
+        let update = "update ltz_live set v = :1 where id = 900";
+        ok(conn, cx, update, &[bind(utc)]).await;
+        let written = ok(conn, cx, sql, &[]).await.rows;
+        println!("  {literal} written {:?}", written[0]);
+        assert_eq!(written, stored, "{literal}");
+    }
+    ok(conn, cx, "delete from ltz_live where id = 900", &[]).await;
+    conn.commit(cx).await.expect("commit");
+}
+
 async fn check_fixed_offset(conn: &mut Connection, cx: &Cx) {
+    check_range_ends(conn, cx).await;
     let expected: Vec<String> = INSTANTS.into_iter().map(text).collect();
     // The session time zone must not matter.
     for session_time_zone in ["+00:00", "-08:00", "+13:45", "America/New_York"] {

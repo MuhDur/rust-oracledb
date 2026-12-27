@@ -734,8 +734,11 @@ impl AsyncThinConnImpl {
         let mut cursor_ids = Vec::new();
         for cursor in cursors.iter().flatten() {
             let impl_obj = cursor.bind(py).getattr("_impl")?;
-            let cursor_impl = impl_obj.extract::<PyRef<'_, AsyncThinCursorImpl>>()?;
-            let cursor_id = cursor_impl.inner.cursor_id;
+            let mut cursor_impl = impl_obj.extract::<PyRefMut<'_, AsyncThinCursorImpl>>()?;
+            // the fetched rows stay readable; the number can become another
+            // statement's
+            cursor_impl.inner.more_rows = false;
+            let cursor_id = std::mem::take(&mut cursor_impl.inner.cursor_id);
             if cursor_id != 0 {
                 cursor_ids.push(cursor_id);
             }
