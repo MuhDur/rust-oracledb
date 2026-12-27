@@ -7,6 +7,7 @@ Requires the PYO_TEST_* environment variables used by the conformance
 harness (see scripts/container.sh env).
 """
 
+import asyncio
 import datetime
 import importlib
 import os
@@ -163,3 +164,119 @@ def test_threaded_cancel_runs_while_blocking_io_is_in_flight(conn, deadline):
     cursor.execute("select 1 from dual")
     assert cursor.fetchone() == (1,)
     cursor.close()
+
+
+FAILS_ON_ROW_5 = "select level, 1 / (5 - level) from dual connect by level <= 9"
+NINE_ROWS = "select 1000 + level from dual connect by level <= 9"
+ALL_NINE = [(1000 + i,) for i in range(1, 10)]
+
+
+def _open_cursor(conn, statement=NINE_ROWS, scrollable=False):
+    cursor = conn.cursor(scrollable=scrollable)
+    cursor.prefetchrows = cursor.arraysize = 2
+    cursor.execute(statement)
+    return cursor
+
+
+def _failing_cursor(conn, scrollable=False):
+    cursor = _open_cursor(conn, FAILS_ON_ROW_5, scrollable)
+    with pytest.raises(oracledb.DatabaseError) as info:
+        cursor.fetchall()
+    assert info.value.args[0].full_code == "ORA-01476"
+    return cursor
+
+
+@pytest.mark.parametrize("scrollable", [False, True])
+def test_failed_cursor_never_reads_another_cursors_rows(conn, deadline, scrollable):
+    """The server gives a closed cursor's number to the next statement. After
+    an error on a later page the Python cursor kept the number, and the next
+    fetch returned, and took away, the rows of that other statement."""
+    failed = _failing_cursor(conn, scrollable)
+    other = _open_cursor(conn)
+    for _ in range(2):
+        with pytest.raises(oracledb.InterfaceError) as info:
+            failed.fetchall()
+        assert info.value.args[0].full_code == "DPY-1006"
+    assert other.fetchall() == ALL_NINE
+    # the Python cursor itself can be used again
+    failed.scrollable = False
+    failed.execute(NINE_ROWS)
+    assert failed.fetchall() == ALL_NINE
+
+
+def test_failed_execute_gives_up_the_previous_result_set(conn, deadline):
+    """The server cursor of the previous query is released before the execute.
+    When that failed, the Python cursor still had its number."""
+    cursor = _open_cursor(conn)
+    with pytest.raises(oracledb.DatabaseError):
+        cursor.execute("select * from no_such_table_ever")
+    other = _open_cursor(conn)
+    with pytest.raises(oracledb.InterfaceError) as info:
+        cursor.fetchall()
+    assert info.value.args[0].full_code == "DPY-1003"
+    # closing it must not touch the cursor that has the number now
+    cursor.close()
+    third = _open_cursor(conn)
+    assert third.fetchmany(4) == ALL_NINE[:4]
+    assert other.fetchall() == ALL_NINE
+    assert third.fetchall() == ALL_NINE[4:]
+
+
+def test_open_cursor_survives_leaving_the_statement_cache(conn, deadline):
+    first = _open_cursor(conn)
+    others = [
+        _open_cursor(conn, f"select {i} + level from dual connect by level <= 9")
+        for i in range(100)
+    ]
+    assert first.fetchall() == ALL_NINE
+    for i, other in enumerate(others):
+        assert other.fetchall() == [(i + level,) for level in range(1, 10)]
+
+
+def test_shim_cursors_do_not_pile_up(conn, deadline):
+    """More rounds than OPEN_CURSORS (300), each way a cursor can end."""
+    for i in range(400):
+        _failing_cursor(conn).close()
+        cursor = _open_cursor(
+            conn, f"select {i} + level from dual connect by level <= 9"
+        )
+        with pytest.raises(oracledb.DatabaseError):
+            cursor.execute("select * from no_such_table_ever")
+        cursor.execute(NINE_ROWS)
+        cursor.parse("select 1 from dual")
+        cursor.executemany("begin null; end;", 2)
+        cursor.close()
+
+
+def test_async_failed_cursor_never_reads_another_cursors_rows(deadline):
+    async def open_cursor(conn, statement=NINE_ROWS):
+        cursor = conn.cursor()
+        cursor.prefetchrows = cursor.arraysize = 2
+        await cursor.execute(statement)
+        return cursor
+
+    async def run():
+        async with oracledb.connect_async(
+            user=os.environ["PYO_TEST_MAIN_USER"],
+            password=os.environ["PYO_TEST_MAIN_PASSWORD"],
+            dsn=os.environ["PYO_TEST_CONNECT_STRING"],
+        ) as conn:
+            failed = await open_cursor(conn, FAILS_ON_ROW_5)
+            with pytest.raises(oracledb.DatabaseError):
+                await failed.fetchall()
+            other = await open_cursor(conn)
+            with pytest.raises(oracledb.InterfaceError) as info:
+                await failed.fetchall()
+            assert info.value.args[0].full_code == "DPY-1006"
+            assert await other.fetchall() == ALL_NINE
+
+            cursor = await open_cursor(conn)
+            with pytest.raises(oracledb.DatabaseError):
+                await cursor.execute("select * from no_such_table_ever")
+            other = await open_cursor(conn)
+            with pytest.raises(oracledb.InterfaceError) as info:
+                await cursor.fetchall()
+            assert info.value.args[0].full_code == "DPY-1003"
+            assert await other.fetchall() == ALL_NINE
+
+    asyncio.run(run())
